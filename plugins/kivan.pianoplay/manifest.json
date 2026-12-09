@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "kivan.pianoplay",
+  "name": "Piano player",
+  "version": "1.0.0",
+  "author": "kivan",
+  "description": "Search piano pieces (piano-midi.de, ~/Music/midi) and have the Roland FP-10 play them over Bluetooth MIDI, heard through the WiiM amp. Runs piano-play.",
+  "kinds": [
+    "overlay"
+  ],
+  "keepLoaded": true,
+  "entryPoints": {
+    "overlay": "PianoPlay.qml"
+  }
+}

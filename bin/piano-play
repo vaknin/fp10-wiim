@@ -1,0 +1,928 @@
+#!/usr/bin/env python3
+"""Play a MIDI piece on the Roland FP-10 itself, over Bluetooth MIDI, heard through the WiiM amp.
+
+The piano plays the notes with its own sound; its headphone out feeds the amp's Line In, so
+playing first puts `wiim-cast` in piano mode. The picker is the kivan.pianoplay shell plugin
+(SUPER + SHIFT + P), which searches through `search`.
+
+The library (~/.local/share/piano-play/library.db, SQLite with an FTS5 index, built by `index`),
+classical only (the jazz sets, PiJAMA and Doug McKenzie, were removed at Aviv's ask, 8 Dec):
+  maestro     MAESTRO v3 (Google Magenta, CC BY-NC-SA): 1,276 performances by Piano-e-Competition
+              pianists, recorded on Disklaviers: real playing, the best quality here.
+  piano-midi  piano-midi.de (Bernd Krueger, CC BY-SA): ~340 classical pieces, sequenced with
+              dynamics and pedal; downloaded into ~/.cache/piano-play by `index`.
+  local       any .mid under ~/Music/midi.
+Results rank by source (local, maestro, piano-midi), then text match.
+The archives are kept in ~/.local/share/piano-play/src and unpacked into lib/.
+
+Radio (on by default; `radio on|off`, kept in ~/.local/state/piano-play.json): when a piece ends,
+the next one is picked from the piece you chose (the station), the way streaming radios do it
+without listening data: a fixed seed (Pandora's station; the seed stays, so the queue does not
+drift off to the centre of the library, Spotify radio's known failure), composer first (Jellyfin's
+Instant Mix uses genre alone), and content similarity for the order (Spotify's audio features;
+for MIDI, jSymbolic-style features: note density, loudness and its spread, register, polyphony,
+pedal, major/minor, the key-relative pitch-class profile, the chord interval classes, rhythm).
+Three in four picks are by the station's composer, nearest in sound to the station piece and a
+little to the last one; the fourth goes to another composer, by how close the two composers
+sound (their mean features) and the piece's own sound. It draws from the best eight at random,
+weighted to the best, and skips what this station played, the 30 last played, and other
+performances of a piece it already played. `next` jumps to the next pick at once.
+
+Bluetooth MIDI: bluetoothd's own MIDI plugin turns the paired FP-10 into an ALSA sequencer
+client "FP-10" once connected. (PipeWire's bluez-midi monitor is off: it raced bluetoothd for
+the device and swallowed the notes, 8 Dec.) Bluetooth is rfkill-blocked when unused here; it is
+unblocked to play, and blocked again after if it was blocked and nothing else (the AirPods)
+uses it.
+
+The player is this script, not aplaymidi, so it can pause and change tempo while it plays: it
+opens an ALSA virtual rawmidi port (libasound through ctypes; a sequencer client of its own),
+connects it to the piano, and sends each event at its time, the clock running at the tempo
+(10-300 %) and stopping while paused. Pausing lifts the pedal and silences the notes; resuming
+puts the pedal back where the piece had it. `pause` and `tempo` write $XDG_RUNTIME_DIR/
+piano-play.ctl, which the player reads within 50 ms. Every channel is folded onto channel 1,
+drums (channel 10) and program changes dropped, so the piano keeps its own tone. Playback runs
+as the transient user unit piano-play; `stop` (or a new `play`) ends it with pedal up and all
+notes off, so nothing hangs. The piano stays connected for 2 minutes after a piece (unit
+piano-play-release runs `release`), so the next starts at once and the link is never cut while
+it is still being set up.
+
+Usage: piano-play search [words...] | play <id|file.mid> | pause | tempo up|down|<10-300> |
+                  next | radio [on|off|toggle] | stop | status | index | release
+  search prints up to 300 pieces as JSON [{id, composer, title, detail, genre, duration,
+  source}]; no words: the recently played, then MAESTRO and piano-midi. status prints the
+  playing piece as JSON ({..., pos, at, tempo, paused, length, radio, station}: pos seconds
+  into the piece at wall time `at`), or {} when none. pause toggles.
+"""
+import ctypes
+import fcntl
+import concurrent.futures
+import csv
+import hashlib
+import html
+import json
+import multiprocessing
+import os
+import random
+import pathlib
+import re
+import signal
+import sqlite3
+import struct
+import subprocess
+import sys
+import time
+import unicodedata
+import urllib.parse
+import urllib.request
+
+PIANO = "F5:1A:6A:7A:33:C4"  # Roland FP-10, paired and trusted
+SITE = "http://piano-midi.de/"
+LIB = pathlib.Path.home() / ".local/share/piano-play"
+DB = LIB / "library.db"
+HISTORY = LIB / "history.json"
+CACHE = pathlib.Path.home() / ".cache/piano-play"
+LOCAL = pathlib.Path.home() / "Music/midi"
+MAESTRO = LIB / "lib/maestro-v3.0.0"
+RANK = {"local": 0, "maestro": 1, "piano-midi": 2}
+SETTINGS = pathlib.Path.home() / ".local/state/piano-play.json"  # {"radio": bool}
+RUN = pathlib.Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+NOW = RUN / "piano-play.json"
+CTL = RUN / "piano-play.ctl"
+BT_STATE = RUN / "piano-play.bt"  # Bluetooth before the first piece: "blocked" or "unblocked"
+TEMPO_MIN, TEMPO_MAX, TEMPO_STEP = 10, 300, 10
+UNIT = "piano-play"
+
+
+def run(*cmd, check=False, timeout=None):
+    return subprocess.run(cmd, check=check, capture_output=True, text=True, timeout=timeout).stdout.strip()
+
+
+def refresh_ui():
+    subprocess.run(["omarchy-shell", "-q", "kivan.pianoplay", "refresh"], capture_output=True, check=False)
+
+
+def fetch(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "piano-play"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return r.read()
+
+
+def text(s):
+    return " ".join(html.unescape(re.sub(r"<[^>]+>", " ", s)).split())
+
+
+# --- Sources ---------------------------------------------------------------------------------
+
+def mmss(s):
+    m = re.fullmatch(r"(\d+):(\d\d)", s or "")
+    return int(m.group(1)) * 60 + int(m.group(2)) if m else None
+
+
+def from_local():
+    if LOCAL.is_dir():
+        for p in sorted(LOCAL.rglob("*.mid*")):
+            yield "local", p.parent.name if p.parent != LOCAL else "My files", \
+                p.stem.replace("_", " "), "", "", None, str(p)
+
+
+def from_maestro():
+    path = MAESTRO / "maestro-v3.0.0.csv"
+    if not path.exists():
+        return
+    with open(path, newline="") as f:
+        for r in csv.DictReader(f):
+            yield ("maestro", r["canonical_composer"], r["canonical_title"],
+                   f"Piano-e-Competition {r['year']}, played on a Disklavier", "classical",
+                   int(float(r["duration"])), str(MAESTRO / r["midi_filename"]))
+
+
+# piano-midi.de heads its pages with surnames; MAESTRO's full names, so a composer is one composer
+# to search and to the radio.
+PIANO_MIDI_NAMES = {
+    "Albéniz": "Isaac Albéniz", "Bach": "Johann Sebastian Bach", "Balakirew": "Mily Balakirev",
+    "Beethoven": "Ludwig van Beethoven", "Borodin": "Alexander Borodin", "Brahms": "Johannes Brahms",
+    "Burgmueller": "Friedrich Burgmüller", "Chopin": "Frédéric Chopin", "Clementi": "Muzio Clementi",
+    "Debussy": "Claude Debussy", "Godowsky": "Leopold Godowsky", "Granados": "Enrique Granados",
+    "Grieg": "Edvard Grieg", "Haydn": "Joseph Haydn", "Liszt": "Franz Liszt",
+    "Mendelssohn": "Felix Mendelssohn", "Moszkowski": "Moritz Moszkowski",
+    "Mozart": "Wolfgang Amadeus Mozart", "Mussorgsky": "Modest Mussorgsky",
+    "Rachmaninov": "Sergei Rachmaninoff", "Ravel": "Maurice Ravel", "Schubert": "Franz Schubert",
+    "Schumann": "Robert Schumann", "Sinding": "Christian Sinding",
+    "Tchaikovsky": "Pyotr Ilyich Tchaikovsky", "Christmas": "Traditional (Christmas carols)",
+}
+
+
+def from_piano_midi():
+    index = fetch(SITE + "midi_files.htm").decode("utf-8", "replace")
+    skip = {"about", "contact", "copy", "datenschutz", "impressum", "indeks", "links",
+            "midi_files", "midi_files_d", "midicoll", "news", "search"}
+    for page in sorted({p for p in re.findall(r'href="([a-z_]+\.htm)"', index)
+                        if p.removesuffix(".htm") not in skip}):
+        doc = fetch(SITE + page).decode("utf-8", "replace")
+        m = re.search(r'<h1 class="head">(.*?)</h1>', doc, re.S)
+        composer = text(m.group(1)) if m else page.removesuffix(".htm").title()
+        composer = PIANO_MIDI_NAMES.get(composer, composer)
+        for block in re.split(r"<h2>", doc)[1:]:
+            work = text(block.split("</h2>", 1)[0])
+            for row in re.findall(r'<tr class="midi">(.*?)</tr>', block, re.S):
+                cells = re.findall(r"<td[^>]*>(.*?)</td>", row, re.S)
+                link = re.search(r'href="(midis/[^"]+?_format0\.mid)"', row) or \
+                    re.search(r'href="(midis/[^"]+?\.mid)"', row)
+                if not cells or not link:
+                    continue
+                part = text(cells[0])
+                tempo = text(cells[1]) if len(cells) > 1 else ""
+                title = work if not part or part == work else f"{work}: {part}"
+                if tempo and tempo not in title:
+                    title += f" ({tempo})"
+                yield ("piano-midi", composer, title, "piano-midi.de", "classical",
+                       mmss(text(cells[2])) if len(cells) > 2 else None, SITE + link.group(1))
+
+
+# --- MIDI length (for the sources without one) -----------------------------------------------
+
+def midi_seconds(path):
+    try:
+        d = pathlib.Path(path).read_bytes()
+        if d[:4] != b"MThd":
+            return None
+        hl = struct.unpack(">I", d[4:8])[0]
+        ntracks, div = struct.unpack(">HH", d[10:14])
+        if div & 0x8000:
+            return None
+        p, tempos, end = 8 + hl, [], 0
+        for _ in range(ntracks):
+            if d[p:p + 4] != b"MTrk":
+                break
+            n = struct.unpack(">I", d[p + 4:p + 8])[0]
+            b, i, tick, rs = d[p + 8:p + 8 + n], 0, 0, None
+            p += 8 + n
+            while i < len(b):
+                dt, i = vlq(b, i)
+                tick += dt
+                st = b[i]
+                if st & 0x80:
+                    i += 1
+                else:
+                    st = rs
+                if st == 0xFF:
+                    ty = b[i]
+                    ln, j = vlq(b, i + 1)
+                    if ty == 0x51 and ln == 3:
+                        tempos.append((tick, int.from_bytes(b[j:j + 3], "big")))
+                    i, rs = j + ln, None
+                elif st in (0xF0, 0xF7):
+                    ln, j = vlq(b, i)
+                    i, rs = j + ln, None
+                else:
+                    rs = st
+                    i += 1 if st & 0xF0 in (0xC0, 0xD0) else 2
+            end = max(end, tick)
+        tempos.sort()
+        secs, last_tick, tempo = 0.0, 0, 500000
+        for t, tp in tempos:
+            if t >= end:
+                break
+            secs += (t - last_tick) * tempo / div / 1e6
+            last_tick, tempo = t, tp
+        return int(secs + (end - last_tick) * tempo / div / 1e6)
+    except (OSError, IndexError, struct.error):
+        return None
+
+
+# --- Library ---------------------------------------------------------------------------------
+
+def index():
+    """Rebuild the library from every source; a source that fails keeps nothing, says why."""
+    LIB.mkdir(parents=True, exist_ok=True)
+    tmp = DB.with_suffix(".tmp")
+    tmp.unlink(missing_ok=True)
+    db = sqlite3.connect(tmp)
+    db.executescript("""
+        CREATE TABLE pieces(id INTEGER PRIMARY KEY, source TEXT, rank INT, composer TEXT,
+                            title TEXT, detail TEXT, genre TEXT, seconds INT, ref TEXT);
+        CREATE VIRTUAL TABLE fts USING fts5(composer, title, detail, genre, source,
+            content='pieces', content_rowid='id', tokenize="unicode61 remove_diacritics 2");
+    """)
+    for source in (from_local, from_maestro, from_piano_midi):
+        try:
+            rows = list(source())
+        except (OSError, ValueError) as e:
+            print(f"{source.__name__}: {e}", file=sys.stderr)
+            continue
+        need = [i for i, r in enumerate(rows) if r[5] is None and not r[6].startswith("http")]
+        if need:
+            with multiprocessing.Pool() as pool:
+                for i, secs in zip(need, pool.map(midi_seconds, [rows[i][6] for i in need], chunksize=256)):
+                    rows[i] = rows[i][:5] + (secs,) + rows[i][6:]
+        db.executemany("INSERT INTO pieces(source, rank, composer, title, detail, genre, seconds, ref)"
+                       " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                       [(r[0], RANK[r[0]], *r[1:]) for r in rows])
+        print(f"{source.__name__}: {len(rows)}", file=sys.stderr)
+    # The radio's features; web pieces are downloaded first, so the radio can measure them.
+    pieces = db.execute("SELECT id, ref FROM pieces").fetchall()
+    with concurrent.futures.ThreadPoolExecutor(8) as ex:
+        paths = list(ex.map(local_file, [ref for _, ref in pieces]))
+    with multiprocessing.Pool() as pool:
+        vecs = pool.map(feature_bytes, paths, chunksize=16)
+    db.execute("CREATE TABLE features(id INTEGER PRIMARY KEY, vec BLOB)")
+    db.executemany("INSERT INTO features VALUES (?, ?)",
+                   [(pid, v) for (pid, _), v in zip(pieces, vecs) if v])
+    print(f"features: {sum(1 for v in vecs if v)} of {len(pieces)}", file=sys.stderr)
+    db.execute("INSERT INTO fts(fts) VALUES ('rebuild')")
+    db.execute("CREATE INDEX by_rank ON pieces(rank, composer, title)")
+    db.commit()
+    db.close()
+    tmp.replace(DB)
+
+
+def connect_db():
+    if not DB.exists():
+        raise SystemExit("no library yet: run `piano-play index`")
+    db = sqlite3.connect(f"file:{DB}?mode=ro", uri=True)
+    db.row_factory = sqlite3.Row
+    return db
+
+
+def as_piece(r):
+    secs = r["seconds"]
+    return {"id": str(r["id"]), "composer": r["composer"], "title": r["title"], "detail": r["detail"],
+            "genre": r["genre"], "source": r["source"],
+            "duration": f"{secs // 60}:{secs % 60:02d}" if secs else ""}
+
+
+def history():
+    try:
+        return [str(i) for i in json.loads(HISTORY.read_text())]
+    except (OSError, ValueError):
+        return []
+
+
+def search(words, limit=300):
+    db = connect_db()
+    tokens = re.findall(r"\w+", " ".join(words).lower())
+    cols = "pieces.id, pieces.composer, pieces.title, pieces.detail, pieces.genre, pieces.source, pieces.seconds"
+    if tokens:
+        q = " ".join('"' + t + '"*' for t in tokens)
+        rows = db.execute(f"SELECT {cols} FROM fts JOIN pieces ON pieces.id = fts.rowid "
+                          "WHERE fts MATCH ? ORDER BY pieces.rank, bm25(fts) LIMIT ?", (q, limit)).fetchall()
+        return [as_piece(r) for r in rows]
+    recent = history()[:30]
+    out = []
+    for pid in recent:
+        r = db.execute(f"SELECT {cols} FROM pieces WHERE id = ?", (pid,)).fetchone()
+        if r:
+            out.append({**as_piece(r), "recent": True})
+    rows = db.execute(f"SELECT {cols} FROM pieces WHERE source IN ('local', 'maestro', 'piano-midi') "
+                      "ORDER BY rank, composer, title LIMIT ?", (limit - len(out),)).fetchall()
+    return out + [as_piece(r) for r in rows if str(r["id"]) not in recent]
+
+
+def piece(pid):
+    """The piece for a library id, or a .mid path given directly."""
+    if pid.startswith("/"):
+        p = pathlib.Path(pid)
+        if not p.is_file():
+            raise SystemExit(f"no such file: {pid}")
+        return {"id": pid, "composer": "", "title": p.stem, "detail": "", "duration": "", "ref": pid}
+    if not pid.isdigit():
+        raise SystemExit(f"not a piece id: {pid}")
+    r = connect_db().execute("SELECT * FROM pieces WHERE id = ?", (int(pid),)).fetchone()
+    if not r:
+        raise SystemExit(f"no piece {pid} (the library was rebuilt? search again)")
+    return {**as_piece(r), "ref": r["ref"]}
+
+
+def piece_file(p):
+    """A local path for the piece, downloading web ones once into the cache."""
+    ref = p["ref"]
+    if not ref.startswith("http"):
+        return pathlib.Path(ref)
+    path = CACHE / (hashlib.sha1(ref.encode()).hexdigest()[:16] + ".mid")
+    if not path.exists():
+        parts = urllib.parse.urlsplit(ref)
+        data = fetch(urllib.parse.urlunsplit(parts._replace(path=urllib.parse.quote(urllib.parse.unquote(parts.path)))))
+        if data[:4] != b"MThd":
+            raise SystemExit(f"{ref}: not a MIDI file")
+        CACHE.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    return path
+
+
+def remember(pid):
+    if pid.isdigit():
+        LIB.mkdir(parents=True, exist_ok=True)
+        HISTORY.write_text(json.dumps([pid] + [h for h in history() if h != pid][:49]))
+
+
+# --- Radio: what to play next -----------------------------------------------------------------
+
+# Krumhansl-Kessler key profiles (C major, C minor): the key estimate behind the key-relative
+# pitch-class profile and the major/minor feature.
+MAJOR = (6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88)
+MINOR = (6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17)
+# Each feature's weight after z-scoring: the 10 scalars count 1, the 12-bin key-relative profile
+# and the 6 chord interval classes count about as much as 3 scalars each.
+WEIGHTS = (1,) * 10 + (0.5,) * 12 + (0.7,) * 6
+SAME_COMPOSER = 0.75  # how often the radio stays with the station's composer
+
+
+def local_file(ref):
+    try:
+        return str(piece_file({"ref": ref}))
+    except (OSError, ValueError, SystemExit):
+        return None
+
+
+def features(path):
+    """The piece's sound as 28 numbers (see WEIGHTS), or None when it has under 20 notes."""
+    import numpy
+    notes, held, pedal_time, pedal_since = [], {}, 0.0, None
+    for t, d in piano_events(path):
+        kind = d[0] & 0xF0
+        if kind == 0x90 and d[2]:
+            held.setdefault(d[1], []).append((t, d[2]))
+        elif kind in (0x80, 0x90) and held.get(d[1]):
+            start, vel = held[d[1]].pop(0)
+            notes.append((start, d[1], vel, t - start))
+        elif kind == 0xB0 and d[1] == 64:
+            if d[2] >= 64 and pedal_since is None:
+                pedal_since = t
+            elif d[2] < 64 and pedal_since is not None:
+                pedal_time, pedal_since = pedal_time + t - pedal_since, None
+    if len(notes) < 20:
+        return None
+    n = numpy.array(notes, dtype=float)
+    onset, pitch, vel, dur = n.T
+    length = max(float((onset + dur).max()), 1.0)
+    pcp = numpy.bincount(pitch.astype(int) % 12, weights=numpy.clip(dur, 0.05, 2), minlength=12)
+    pcp /= pcp.sum()
+    corr = [(numpy.corrcoef(pcp, numpy.roll(prof, k))[0, 1], k, prof is MAJOR)
+            for prof in (MAJOR, MINOR) for k in range(12)]
+    major = max(c for c, _, m in corr if m)
+    minor = max(c for c, _, m in corr if not m)
+    tonic = max(corr)[1]
+    # Chords: notes struck within 30 ms; the interval classes between their notes.
+    ic = numpy.zeros(6)
+    order = numpy.argsort(onset)
+    group = [order[0]]
+    for i in list(order[1:]) + [None]:
+        if i is not None and onset[i] - onset[group[0]] < 0.03:
+            group.append(i)
+            continue
+        ps = pitch[group]
+        for a in range(len(ps)):
+            for b in range(a + 1, len(ps)):
+                c = int(abs(ps[a] - ps[b])) % 12
+                if c:
+                    ic[min(c, 12 - c) - 1] += 1
+        group = [i]
+    if ic.sum():
+        ic /= ic.sum()
+    ioi = numpy.diff(numpy.unique(numpy.round(onset, 2)))
+    ioi = numpy.log(ioi[ioi > 0.01]) if (ioi > 0.01).sum() > 2 else numpy.zeros(3)
+    scalars = [numpy.log(len(notes) / length), vel.mean(), vel.std(), pitch.mean(), pitch.std(),
+               numpy.log(dur.sum() / length), pedal_time / length, major - minor,
+               numpy.median(ioi), ioi.std()]
+    return numpy.array(scalars + list(numpy.roll(pcp, -tonic)) + list(ic), dtype=numpy.float32)
+
+
+def feature_bytes(path):
+    try:
+        v = features(path) if path else None
+    except (Exception, SystemExit):
+        return None
+    return v.tobytes() if v is not None else None
+
+
+def composers(name):
+    """A piece's composers: "Franz Schubert / Franz Liszt" is both (a transcription)."""
+    return {c.strip() for c in (name or "").split(" / ") if c.strip()}
+
+
+ROMAN = {"i": "1", "ii": "2", "iii": "3", "iv": "4", "v": "5", "vi": "6", "vii": "7", "viii": "8",
+         "ix": "9", "x": "10", "xi": "11", "xii": "12"}
+FILLER = {"in", "and", "the", "of", "for", "from", "no", "nos", "op", "major", "minor", "complete",
+          "book", "series", "vol", "flat", "sharp", "des", "du", "de", "la", "le", "les", "et"}
+
+
+def work(title):
+    """A title as (catalogue number, word set), to tell the same piece under other wording: MAESTRO
+    names one work "Sonata No. 3 in B Minor, Op. 58" and "Sonata 3 Op. 58"."""
+    t = unicodedata.normalize("NFKD", title.lower()).encode("ascii", "ignore").decode()
+    cat = re.search(r"\b(op|opus|bwv|k|kv|d|l|hob|s|woo|bb|sz)\.?\s*(\d+[a-z]?)(?:[\s,.]*(?:no|nos)\.?\s*(\d+))?", t)
+    sig = (cat.group(1).replace("opus", "op").replace("kv", "k"), cat.group(2), cat.group(3)) if cat else None
+    if cat:
+        t = t[:cat.start()] + t[cat.end():]  # words alone, so a title with a number matches one without
+    words = set()
+    for w in re.findall(r"[a-z]+|\d+", t):
+        w = ROMAN.get(w, w)
+        if w in FILLER or (len(w) < 3 and not w.isdigit()):
+            continue
+        words.add(w[:-1] if len(w) > 4 and w.endswith("s") else w)
+    return sig, words
+
+
+def same_work(a, b):
+    if a[0] and b[0]:
+        return a[0] == b[0]
+    union = a[1] | b[1]
+    return bool(union) and len(a[1] & b[1]) / len(union) >= 0.7
+
+
+def next_piece(station, played):
+    """The radio's next piece id for the station (the piece first chosen), after `played`."""
+    import numpy
+    db = connect_db()
+    rows = db.execute("SELECT p.id, p.composer, p.title, f.vec FROM pieces p"
+                      " JOIN features f ON f.id = p.id").fetchall()
+    ids = [str(r["id"]) for r in rows]
+    where = {pid: i for i, pid in enumerate(ids)}
+    m = numpy.frombuffer(b"".join(r["vec"] for r in rows), dtype=numpy.float32).reshape(len(rows), -1)
+    mu, sd = m.mean(0), m.std(0) + 1e-6
+    z = (m - mu) / sd * numpy.array(WEIGHTS, dtype=numpy.float32)
+    z /= numpy.linalg.norm(z, axis=1, keepdims=True) + 1e-9
+
+    def vector(pid):
+        if pid in where:
+            return z[where[pid]]
+        v = features(piece_file(piece(pid)))  # a file played directly: measure it now
+        if v is None:
+            return numpy.zeros(z.shape[1], dtype=numpy.float32)
+        v = (v - mu) / sd * numpy.array(WEIGHTS, dtype=numpy.float32)
+        return v / (numpy.linalg.norm(v) + 1e-9)
+
+    seed, last = vector(station), vector(played[-1])
+    seed_comp = composers(piece(station)["composer"]) if station.isdigit() else set()
+    comp = [composers(r["composer"]) for r in rows]
+    works = [work(r["title"]) for r in rows]
+    done = [(comp[where[p]], works[where[p]]) for p in played if p in where]
+    recent = set(played) | set(history()[:30])
+
+    def played_already(i):
+        return any(comp[i] & c and same_work(works[i], w) for c, w in done)
+
+    def pools(skip_recent):
+        ok = [i for i in range(len(rows)) if not (skip_recent and ids[i] in recent) and not played_already(i)]
+        return [i for i in ok if comp[i] & seed_comp], [i for i in ok if not comp[i] & seed_comp]
+
+    same, other = pools(True)
+    if not same and not other:
+        same, other = pools(False)
+    if same and (not other or random.random() < SAME_COMPOSER):
+        pool = same
+        score = 0.7 * (z[pool] @ seed) + 0.3 * (z[pool] @ last)
+    elif other:
+        # How close two composers sound: their pieces' mean vectors.
+        by = {}
+        for i, c in enumerate(comp):
+            for name in c:
+                by.setdefault(name, []).append(i)
+        mean = {name: z[i].mean(0) for name, i in by.items()}
+        home = numpy.mean([mean[c] for c in seed_comp if c in mean], axis=0) if seed_comp & mean.keys() else seed
+        home = home / (numpy.linalg.norm(home) + 1e-9)
+        affinity = numpy.array([max(float(mean[c] @ home) / (numpy.linalg.norm(mean[c]) + 1e-9)
+                                    for c in comp[i]) if comp[i] else 0.0 for i in other])
+        pool = other
+        score = 0.5 * affinity + 0.35 * (z[pool] @ seed) + 0.15 * (z[pool] @ last)
+    else:
+        return None
+    best = numpy.argsort(-score)[:8]
+    weights = numpy.exp((score[best] - score[best].max()) / 0.05)
+    return ids[pool[int(random.choices(best, weights=weights)[0])]]
+
+
+# --- MIDI: the piece as timed events for the piano ------------------------------------------
+
+def vlq(b, i):
+    v = 0
+    while True:
+        c = b[i]
+        i += 1
+        v = (v << 7) | (c & 0x7F)
+        if not c & 0x80:
+            return v, i
+
+
+def piano_events(path):
+    """[(seconds, bytes)] in time order, at the file's own tempo: channel events folded onto
+    channel 1, drums (channel 10) and program changes dropped (Doug McKenzie's band
+    arrangements have drums, which as piano notes are noise; a bass line stays: on the piano
+    it is a left hand)."""
+    d = pathlib.Path(path).read_bytes()
+    if d[:4] != b"MThd":
+        raise SystemExit(f"{path}: not a MIDI file")
+    hl = struct.unpack(">I", d[4:8])[0]
+    ntracks, div = struct.unpack(">HH", d[10:14])
+    if div & 0x8000:
+        raise SystemExit(f"{path}: SMPTE timing is not supported")
+    p, raw = 8 + hl, []  # (tick, seq, tempo or None, bytes)
+    for _ in range(ntracks):
+        if d[p:p + 4] != b"MTrk":
+            break
+        n = struct.unpack(">I", d[p + 4:p + 8])[0]
+        b, i, tick, rs = d[p + 8:p + 8 + n], 0, 0, None
+        p += 8 + n
+        while i < len(b):
+            dt, i = vlq(b, i)
+            tick += dt
+            st = b[i]
+            if st & 0x80:
+                i += 1
+            else:
+                st = rs
+            if st == 0xFF:
+                ln, j = vlq(b, i + 1)
+                if b[i] == 0x51 and ln == 3:
+                    raw.append((tick, len(raw), int.from_bytes(b[j:j + 3], "big"), None))
+                i, rs = j + ln, None
+            elif st in (0xF0, 0xF7):
+                ln, j = vlq(b, i)
+                i, rs = j + ln, None
+            else:
+                rs, kind = st, st & 0xF0
+                size = 1 if kind in (0xC0, 0xD0) else 2
+                data, i = b[i:i + size], i + size
+                if kind != 0xC0 and st & 0x0F != 9:
+                    raw.append((tick, len(raw), None, bytes([kind]) + data))
+    raw.sort(key=lambda e: (e[0], e[1]))
+    out, secs, last, tempo = [], 0.0, 0, 500000
+    for tick, _, new_tempo, data in raw:
+        secs += (tick - last) * tempo / div / 1e6
+        last = tick
+        if new_tempo is not None:
+            tempo = new_tempo
+        else:
+            out.append((secs, data))
+    return out
+
+
+# --- Bluetooth -------------------------------------------------------------------------------
+
+def seq_port():
+    for line in run("aconnect", "-l").splitlines():
+        m = re.match(r"client (\d+): 'FP-10'", line)
+        if m:
+            return f"{m.group(1)}:0"
+    return None
+
+
+def connect():
+    """Connect the piano (or reuse the connection still open); its sequencer port, or None.
+    The first unblock of Bluetooth records whether it was blocked, for `release`."""
+    blocked = "unblocked" not in run("rfkill", "-n", "-o", "SOFT", "list", "bluetooth")
+    if not BT_STATE.exists():
+        BT_STATE.write_text("blocked" if blocked else "unblocked")
+    if blocked:
+        run("rfkill", "unblock", "bluetooth")
+        time.sleep(1.5)
+    port = seq_port()
+    for attempt in range(2):
+        if port:
+            break
+        conn = subprocess.Popen(["bluetoothctl", "connect", PIANO],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            for _ in range(48):
+                port = seq_port()
+                if port:
+                    break
+                time.sleep(0.25)
+        finally:
+            conn.kill()
+    return port
+
+
+# The piano stays connected for RELEASE_AFTER seconds after a piece, so the next one starts at
+# once and the link is never torn down while it is being set up. 8 Dec: picking pieces in quick
+# succession disconnected the FP-10 in the middle of its GATT setup ("MIDI I/O: notifications
+# not enabled"), after which it stopped advertising until switched off and on.
+RELEASE_AFTER = 120
+RELEASE_UNIT = "piano-play-release"
+
+
+def schedule_release():
+    run("systemctl", "--user", "stop", f"{RELEASE_UNIT}.timer")
+    run("systemctl", "--user", "reset-failed", f"{RELEASE_UNIT}.service")
+    run("systemd-run", "--user", f"--unit={RELEASE_UNIT}", f"--on-active={RELEASE_AFTER}",
+        "--collect", "--quiet", sys.executable, str(pathlib.Path(__file__).resolve()), "release")
+
+
+def cancel_release():
+    run("systemctl", "--user", "stop", f"{RELEASE_UNIT}.timer")
+
+
+def release():
+    """Disconnect the piano; block Bluetooth again if it was, unless the AirPods use it."""
+    if run("systemctl", "--user", "is-active", UNIT) in ("active", "activating"):
+        return  # a piece started meanwhile; its end schedules the next release
+    try:
+        run("bluetoothctl", "disconnect", PIANO, timeout=10)
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        was_blocked = BT_STATE.read_text() == "blocked"
+    except OSError:
+        was_blocked = False
+    if was_blocked and not run("wiim-cast", "status").endswith(" earbuds"):
+        run("rfkill", "block", "bluetooth")
+    BT_STATE.unlink(missing_ok=True)
+
+
+# --- Playing ---------------------------------------------------------------------------------
+
+class Stopped(Exception):
+    """SIGTERM (`stop`, or a new `play`) before the piece started."""
+
+
+class Port:
+    """An ALSA virtual rawmidi output (its own sequencer client), connected to `dest`."""
+
+    def __init__(self, dest):
+        self.lib = ctypes.CDLL("libasound.so.2")
+        self.lib.snd_rawmidi_write.restype = ctypes.c_ssize_t
+        self.out = ctypes.c_void_p()
+        if self.lib.snd_rawmidi_open(None, ctypes.byref(self.out), b"virtual", 0) < 0:
+            raise RuntimeError("could not open an ALSA virtual MIDI port")
+        m = re.search(rf"client (\d+): '[^']*' \[type=user,pid={os.getpid()}\]", run("aconnect", "-l"))
+        if not m or subprocess.run(["aconnect", f"{m.group(1)}:0", dest]).returncode:
+            raise RuntimeError(f"could not connect to the piano's MIDI port {dest}")
+
+    def send(self, data):
+        self.lib.snd_rawmidi_write(self.out, data, len(data))
+
+    def silence(self):
+        # Pedal up, all notes off, all sound off.
+        self.send(bytes([0xB0, 64, 0, 0xB0, 123, 0, 0xB0, 120, 0]))
+
+
+def read_ctl():
+    """(tempo, paused, next): `next` counts the skips asked for."""
+    try:
+        c = json.loads(CTL.read_text())
+        return (max(TEMPO_MIN, min(TEMPO_MAX, int(c.get("tempo", 100)))), bool(c.get("paused")),
+                int(c.get("next", 0)))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return 100, False, 0
+
+
+def write_ctl(tempo, paused, skips=0):
+    tmp = CTL.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"tempo": tempo, "paused": paused, "next": skips}))
+    tmp.replace(CTL)
+
+
+def perform(port, events, info):
+    """Send the events at their times. Returns "end", "next" (skipped) or "stopped"."""
+    length = events[-1][0] if events else 0.0
+    pos, idx, pedal = 0.0, 0, 0
+    tempo, paused = 100, False
+    ctl_seen = None
+
+    def publish():
+        NOW.write_text(json.dumps({**info["piece"], "pos": round(pos, 3), "at": time.time(),
+                                   "tempo": tempo, "paused": paused, "length": round(length, 1),
+                                   "radio": radio_on(), "station": info["station"]}))
+        refresh_ui()
+
+    write_ctl(100, False)
+    publish()
+    last = time.monotonic()
+    while idx < len(events):
+        if info["stopping"]:
+            return "stopped"
+        try:
+            mtime = CTL.stat().st_mtime_ns
+        except OSError:
+            mtime = None
+        if mtime != ctl_seen:
+            ctl_seen = mtime
+            new_tempo, new_paused, skips = read_ctl()
+            if skips:
+                return "next"
+            if new_paused and not paused:
+                port.silence()
+            elif paused and not new_paused and pedal:
+                port.send(bytes([0xB0, 64, pedal]))  # the pedal back where the piece had it
+            tempo, paused = new_tempo, new_paused
+            publish()
+        now = time.monotonic()
+        if not paused:
+            pos += (now - last) * tempo / 100
+        last = now
+        while idx < len(events) and events[idx][0] <= pos and not paused:
+            data = events[idx][1]
+            if data[0] == 0xB0 and data[1] == 64:
+                pedal = data[2]
+            port.send(data)
+            idx += 1
+        if idx < len(events):
+            gap = 0.05 if paused else (events[idx][0] - pos) * 100 / tempo
+            time.sleep(max(0.0, min(0.05, gap)))
+    return "end"
+
+
+def serve(pid):
+    """The unit's body: connect, play to the end (or SIGTERM), then the radio's next piece while
+    it is on (or `next` asks), silence, clean up."""
+    info = {"stopping": False, "playing": False}
+
+    def on_term(*_):
+        if not info["playing"]:
+            raise Stopped
+        info["stopping"] = True
+
+    signal.signal(signal.SIGTERM, on_term)
+    p = piece(pid)
+    info["piece"] = {k: v for k, v in p.items() if k != "ref"}
+    # The radio's station, as the picker shows it: the composer's surname (or the title).
+    info["station"] = p["composer"].split(" / ")[0].split()[-1] if p["composer"] else p["title"]
+    cancel_release()
+    port, dest, error = None, None, None
+    played = [pid]
+    try:
+        events = piano_events(piece_file(p))
+        if run("wiim-cast", "status") != "on piano":
+            subprocess.run(["wiim-cast", "on", "piano"], check=False)
+        dest = connect()
+        if not dest:
+            raise RuntimeError("The piano is not answering over Bluetooth: is it on? If it is, switch it off and on")
+        port = Port(dest)
+        info["playing"] = True
+        while True:
+            how = perform(port, events, info)
+            if how == "stopped" or (how == "end" and not radio_on()):
+                break
+            port.silence()
+            nxt = next_piece(pid, played)
+            if not nxt:
+                break
+            played.append(nxt)
+            remember(nxt)
+            p = piece(nxt)
+            info["piece"] = {k: v for k, v in p.items() if k != "ref"}
+            events = piano_events(piece_file(p))
+            if how == "end":
+                time.sleep(2)  # a breath between pieces
+    except Stopped:
+        pass
+    except (Exception, SystemExit) as e:  # shown in the picker until the next play or stop
+        error = str(e) or type(e).__name__
+    finally:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)  # cleanup runs to the end
+        if port:
+            port.silence()
+            time.sleep(0.2)  # let the silence leave before the port closes
+        schedule_release()
+        CTL.unlink(missing_ok=True)
+        if error:
+            NOW.write_text(json.dumps({**info["piece"], "error": error}))
+        else:
+            NOW.unlink(missing_ok=True)
+        refresh_ui()
+
+
+def control(cmd, arg=None):
+    """`pause` (toggle), `tempo up|down|N` or `next` for the piece playing; prints the state."""
+    if not NOW.exists() or not CTL.exists():
+        raise SystemExit("nothing is playing")
+    tempo, paused, skips = read_ctl()
+    if cmd == "pause":
+        paused = not paused
+    elif cmd == "next":
+        skips += 1
+    elif arg in ("up", "down"):
+        tempo += TEMPO_STEP if arg == "up" else -TEMPO_STEP
+    elif arg and arg.isdigit():
+        tempo = int(arg)
+    else:
+        raise SystemExit("tempo up|down|<10-300>")
+    tempo = max(TEMPO_MIN, min(TEMPO_MAX, tempo))
+    write_ctl(tempo, paused, skips)
+    print(json.dumps({"tempo": tempo, "paused": paused}))
+
+
+def radio_on():
+    try:
+        return bool(json.loads(SETTINGS.read_text()).get("radio", True))
+    except (OSError, ValueError, AttributeError):
+        return True
+
+
+def set_radio(arg):
+    on = {"on": True, "off": False, "toggle": not radio_on()}.get(arg)
+    if on is None:
+        raise SystemExit("radio [on|off|toggle]")
+    SETTINGS.parent.mkdir(parents=True, exist_ok=True)
+    tmp = SETTINGS.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"radio": on}))
+    tmp.replace(SETTINGS)
+    if NOW.exists() and "at" in (now := status()):
+        NOW.write_text(json.dumps({**now, "radio": on}))
+    refresh_ui()
+
+
+def play(pid):
+    with open(RUN / "piano-play.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        stop()
+        p = piece(pid)
+        piece_file(p)  # download now, so a bad id fails here, not in the unit
+        remember(pid)
+        NOW.write_text(json.dumps({**{k: v for k, v in p.items() if k != "ref"}, "connecting": True}))
+        refresh_ui()
+        run("systemctl", "--user", "reset-failed", UNIT)
+        subprocess.run(["systemd-run", "--user", f"--unit={UNIT}", "--collect", "--quiet",
+                        "-p", "KillMode=mixed", "-p", "TimeoutStopSec=15",
+                        sys.executable, str(pathlib.Path(__file__).resolve()), "serve", pid],
+                       check=True)
+
+
+def stop():
+    if run("systemctl", "--user", "is-active", UNIT) in ("active", "activating", "deactivating"):
+        run("systemctl", "--user", "stop", UNIT, timeout=20)
+    NOW.unlink(missing_ok=True)
+    refresh_ui()
+
+
+def status():
+    try:
+        return json.loads(NOW.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def main():
+    args = sys.argv[1:]
+    cmd = args[0] if args else "help"
+    if cmd == "search":
+        print(json.dumps(search(args[1:]), ensure_ascii=False))
+    elif cmd == "index" and len(args) == 1:
+        index()
+    elif cmd == "play" and len(args) == 2:
+        play(args[1])
+    elif cmd == "serve" and len(args) == 2:
+        serve(args[1])
+    elif cmd == "pause" and len(args) == 1:
+        control("pause")
+    elif cmd == "next" and len(args) == 1:
+        control("next")
+    elif cmd == "radio" and len(args) <= 2:
+        if len(args) == 2:
+            set_radio(args[1])
+        print("on" if radio_on() else "off")
+    elif cmd == "tempo" and len(args) == 2:
+        control("tempo", args[1])
+    elif cmd == "release" and len(args) == 1:
+        release()
+    elif cmd == "stop" and len(args) == 1:
+        stop()
+    elif cmd == "status" and len(args) == 1:
+        print(json.dumps(status(), ensure_ascii=False))
+    else:
+        print(__doc__)
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,1268 @@
+#!/usr/bin/env python3
+"""Where the laptop's sound goes, and what the WiiM Amp Pro ("Receiver") plays.
+
+Four modes, picked from the kivan.sound picker (Super+Shift+R, or the bar's Receiver icon):
+  off      laptop audio on the laptop; the amp is left alone.
+  wifi     all laptop audio to the amp over Wi-Fi (below).
+  earbuds  all laptop audio to the AirPods Pro over Bluetooth.
+  piano    the amp plays its analog Line In (the Roland FP-10's headphone out, 3.5 mm to 2x RCA);
+           laptop audio stays on the laptop.
+Each step first undoes the one before it. A mode that fails to start (amp unreachable, AirPods
+in their case) is undone too but stays selected, shown red; so does one that drops later (the
+AirPods put away). Picking it again retries; `off` always ends it.
+Changes take a lock (one at a time; requests queue); `status` reports "busy" meanwhile.
+The selection lives in $XDG_RUNTIME_DIR/wiim-cast.json, so a reboot starts off.
+
+Wi-Fi: the amp has no AirPlay, so it pulls a stream over HTTP (DLNA/LinkPlay):
+  1. a PipeWire sink "wiim" becomes the default output; every stream moves to it;
+  2. a transient user unit (wiim-cast) serves the sink's monitor as FLAC, a fresh ffmpeg per
+     connection, and is told to play it by LinkPlay `setPlayerCmd:play:<url>`;
+  3. the sink's volume and mute ARE the amp's, both ways (the unit keeps them in step over
+     the LinkPlay API), and its monitor ignores them (monitor.channel-volumes=false): the audio
+     leaves at full scale and the laptop's volume keys turn the amp's own knob. (Before this
+     the stream was full scale but the amp sat at 15/100: very quiet at "100%".)
+  Delay ~0.7 s. The amp starts any network stream ~2.4 s behind and no API changes that, but
+  the 2.4 s is only how full its buffer is: audio withheld from it is delay removed (measured
+  27 Nov; it runs dry at ~0.5 s). So the unit drops PCM until the delay is `wiim-cast delay`
+  (default 700 ms, kept in ~/.local/state/wiim-cast.delay), measuring it as audio fed minus
+  the amp's `curpos`, and the sink REPORTS the measured delay (ProcessLatency). Players that
+  sync picture to the audio clock (browsers, mpv) hold the picture back by it: lip sync.
+  Drift after that is taken up by resampling 0.3 % (unheard), not by cutting or padding.
+  Pause is instant: MPRIS tells the unit a player feeding the sink paused, and it pauses the
+  amp, which keeps its buffer; resumed within PAUSE_MAX (8 s) the sound goes on at once from
+  where it stopped. After a seek the amp is muted while it plays out what it held from before.
+  What is left, the length of the delay: after play, a seek or a long pause the picture waits
+  before it moves (the sound for it cannot reach the amp sooner). Games, calls and anything
+  live cannot be compensated; use the earbuds for those.
+  The sink is a pw-loopback's capture side, its playback side left unlinked: a null sink
+  refuses ProcessLatency (measured 27 Nov, PipeWire 1.6.9).
+Earbuds: connects the paired AirPods Pro (A2DP; a headset profile is switched to A2DP) and makes
+  them the default output. Bluetooth is rfkill-blocked when unused; it is unblocked for this
+  and blocked again after, if it was blocked before.
+Piano: LinkPlay `switchmode:line-in` (getPlayerStatus mode 40), and the amp's volume set to
+  `wiim-cast piano-volume` (default PIANO_VOL_DEFAULT): a fixed gain, so the piano's own volume
+  knob sets how loud it is (the FP-10 does not report its knob over MIDI, so the amp cannot
+  follow it). Leaving it puts the amp's volume back and switches it to its network input
+  (`switchmode:wifi`), if it is still on Line In, so it stops passing the piano through.
+
+The amp has a fixed lease, 192.168.1.104 (reserved on the router 27 Nov); /etc/nftables.conf
+admits only it to tcp/8765, and so does the server.
+
+Usage: wiim-cast on wifi|earbuds|piano | off | status | delay [ms] | piano-volume [0-100|up|down]
+  status prints "<on|off|missing|busy> <off|wifi|earbuds|piano>"; `delay` and `piano-volume`
+  with no argument print it; `piano-volume N|up|down` (up/down: 5 steps) applies at once while
+  piano is on, and prints the new value.
+No notifications: the bar shows it, kivan.indicators/indicators/Receiver.qml (green on, dim
+off, red failed or dropped, yellow busy); the picker is ~/.config/omarchy/plugins/kivan.sound,
+bound in ~/.config/hypr/bindings.lua.
+"""
+import collections
+import contextlib
+import fcntl
+import http.client
+import http.server
+import json
+import os
+import pathlib
+import math
+import re
+import socket
+import ssl
+import subprocess
+import statistics
+import sys
+import threading
+import time
+
+import numpy
+from gi.repository import Gio, GLib
+
+AMP_IP = "192.168.1.104"
+# AirPods Pro, paired and trusted.
+EARBUDS = "48:E1:5C:E5:EC:2F"
+EARBUDS_SINK_PREFIX = "bluez_output." + EARBUDS.replace(":", "_")
+EARBUDS_CARD = "bluez_card." + EARBUDS.replace(":", "_")
+# The modes besides off.
+MODES = ("wifi", "earbuds", "piano")
+# getPlayerStatus "mode" while the amp plays its Line In (10: network stream, 41: Bluetooth).
+LINE_IN = "40"
+# The amp's volume while it plays the piano, 0-100; PIANO_VOL_DEFAULT until set. At 33-36 the
+# piano at full volume was "REALLY low" (8 Dec).
+PIANO_VOL = pathlib.Path.home() / ".local/state/wiim-cast.piano-volume"
+PIANO_VOL_DEFAULT = 70
+SINK = "wiim"
+SINK_OUT = SINK + "-unlinked"
+PORT = 8765
+UNIT = "wiim-cast"
+STATE_DIR = pathlib.Path.home() / ".local/state"
+RUN_DIR = pathlib.Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+# The selected mode; while it runs, what leaving it restores (previous sink, Bluetooth's block);
+# "failed" with why, when it could not start. Absent: off.
+STATE = RUN_DIR / "wiim-cast.json"
+# Held exclusively while a mode changes, shared while `status` looks.
+LOCK = RUN_DIR / "wiim-cast.lock"
+# Touched by the server each time the amp pulls the stream; `on` waits for it.
+PULLED = STATE_DIR / "wiim-cast.pulled"
+# The Wi-Fi delay the unit holds the amp at, in ms; DELAY_DEFAULT until `wiim-cast delay <ms>`.
+# Measured 27 Nov: the amp starts a stream ~2.4 s behind (DELAY_START) and runs dry at
+# ~450-550 ms, so DELAY_MIN leaves no margin and the default leaves ~200 ms for Wi-Fi jitter.
+DELAY = STATE_DIR / "wiim-cast.delay"
+DELAY_DEFAULT = 700
+DELAY_MIN = 550
+DELAY_START = 2400
+# The amp updates curpos in jumps every ~75-90 ms, lagging 0-75 ms (28 Nov): one reading put
+# the estimate off by up to ±85 ms. So each poll reads it CURPOS_BURST times on a kept-open
+# connection (request ~5 ms), and takes its upper envelope over the window. The delay is that
+# against the capture's frame count (Servo.poll); heard minus that: CURPOS_LAG, set (29 Nov)
+# so that Brave's picture meets the sound on the amp as it does on the laptop's speaker.
+CURPOS_BURST = 7
+CURPOS_LAG = 96
+# Brave shows the picture this much later than the reported delay asks (same test: with the
+# true delay reported, sound led by 13-20 ms more than on the laptop's own speaker).
+PLAYER_LEAD = 15
+# Pause: the amp reconnects after ~12 s without data, so a longer pause is flushed. A pause
+# and resume takes 60-140 ms off the delay, varying (Brave, tail kept, 30 Nov: median ~110), and the
+# amp's position while paused does not tell how much: the poll re-measures it quickly,
+# from RESUME_SETTLE (s) after the resume, and resamples the rest away at RESYNC_RATE. The
+# loss and what the delay is below the target are made up by sending the amp's resume up to
+# RESUME_HOLD later than the player's: sound starts that much after the press, with no gap.
+# Sound within WAKE_GRACE of a pause is the paused player's tail, not other audio waking the
+# amp: it goes to the amp, which plays it after the resume. Brave does not cork its stream on
+# pause, so what it had queued still arrives; dropped, each pause cost that much (~100 ms) of
+# sound Brave counts as heard, and the sound ran ahead of the picture (30 Nov). The amp
+# restarts at DELAY_DRY once its buffer has run dry. All in ms but PAUSE_MAX, WAKE_GRACE and
+# RESUME_SETTLE (s).
+PAUSE_MAX = 8
+PAUSE_LOSS = 110
+RESUME_HOLD = 200
+# The amp's curpos sometimes jumps by 75-750 ms while the sound runs on, unbroken (mic, 30 Nov
+# and 1 Dec). A measured delay that moves more than CURPOS_JUMP ms between two polls, from at
+# least DELAY_DRY + 35 (so the amp was not running dry, which really adds delay), is such a
+# jump: the measure is rebased, nothing is cut. Only the start of a stream is ever cut.
+CURPOS_JUMP = 50
+RESUME_SETTLE = 0.3
+WAKE_GRACE = 0.5
+DELAY_DRY = 565
+# The wiim sink lost (pw-loopback killed): a player that paused within this (s) is played again.
+PLAY_BACK = 3
+# An MPRIS Seeked counts as a seek when the player lands this far (s) from where it should be.
+SEEK_JUMP = 1.0
+# The delay is held at what the sink reported when the player last started: Brave takes a
+# new figure when it starts or resumes, mid-play only a large change (73 ms: yes, after
+# ~1.5 s; steps of 8-11 ms: never; 30 Nov), so a delay stretched toward the target while
+# reporting each step left the picture behind by 3 ms a second. Drift is put right by
+# resampling at STRETCH_RATE (0.3 %, ~5 cents: unheard) once the delay is STRETCH_BAND ms off;
+# more than RESYNC ms off (after a resume) at RESYNC_RATE (1 %, ~17 cents, for a second or
+# three). Only a delay STRETCH_MAX ms off the target (a start) is cut at once. Cut or padded
+# in one go, the ~85 ms steps the drift needed every few minutes were gaps in the sound
+# (28 Nov). The resampling is band-limited (windowed sinc, SINC_HALF taps a side) with a
+# phase kept across chunks: the first version interpolated linearly, chunk by chunk, which
+# wobbled the treble 100 times a second while it ran (heard as crackle, 29 Nov).
+STRETCH_RATE = 0.003
+STRETCH_BAND = 10
+RESYNC = 20
+RESYNC_RATE = 0.01
+STRETCH_MAX = 300
+SINC_HALF = 16
+# Every splice in the stream (pause, resume, silence added, frames dropped, capture restarted)
+# is faded out and in over FADE frames (5 ms), not cut mid-wave: a cut is a click. The pump
+# holds FADE frames back for it, which CURPOS_LAG includes.
+FADE = 240
+
+
+def run(*cmd, check=True, timeout=None):
+    return subprocess.run(cmd, check=check, capture_output=True, text=True, timeout=timeout).stdout.strip()
+
+
+def refresh_bar():
+    """Ping the bar's Receiver icon and the kivan.sound picker to re-read the state."""
+    subprocess.run(["omarchy-shell", "-q", "omarchy.indicators", "refresh"],
+                   capture_output=True, check=False)
+    subprocess.run(["omarchy-shell", "-q", "kivan.sound", "refresh"],
+                   capture_output=True, check=False)
+
+
+class Failed(Exception):
+    """A mode could not start; the message says why."""
+
+
+# One HTTPS connection per thread, kept open: a handshake costs the amp ~65 ms, a request on an
+# open connection ~5 ms (28 Nov), and a pause has to be heard at once.
+_AMP_CONN = threading.local()
+
+
+def amp(command, timeout=5):
+    for attempt in (0, 1):
+        c = getattr(_AMP_CONN, "c", None)
+        if c is None:
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE  # the amp serves a self-signed cert
+            c = _AMP_CONN.c = http.client.HTTPSConnection(AMP_IP, context=ctx, timeout=timeout)
+        try:
+            if c.sock:
+                c.sock.settimeout(timeout)
+            c.request("GET", "/httpapi.asp?command=" + command)
+            return c.getresponse().read().decode()
+        except (OSError, http.client.HTTPException):
+            c.close()
+            _AMP_CONN.c = None
+            if attempt:  # the amp may have closed an idle connection: one fresh try
+                raise
+
+
+def amp_status(timeout=5):
+    return json.loads(amp("getPlayerStatus", timeout))
+
+
+def ours(st):
+    """The amp is on our stream."""
+    title = bytes.fromhex(st.get("Title", "")).decode(errors="ignore")
+    return st.get("vendor") == "CustomPushUrl" and title.endswith(f":{PORT}/stream.flac")
+
+
+def sinks():
+    return [l.split("\t")[1] for l in run("pactl", "list", "short", "sinks").splitlines()]
+
+
+def earbuds_sink():
+    return next((s for s in sinks() if s.startswith(EARBUDS_SINK_PREFIX)), None)
+
+
+def unit_active():
+    return run("systemctl", "--user", "is-active", UNIT, check=False) == "active"
+
+
+def move_all_streams(sink):
+    for s in json.loads(run("pactl", "-f", "json", "list", "sink-inputs") or "[]"):
+        # Not the wiim sink's own unlinked playback side: into a sink it would be a loop.
+        if s.get("properties", {}).get("node.name") != SINK_OUT:
+            run("pactl", "move-sink-input", str(s["index"]), sink, check=False)
+
+
+def get_delay():
+    try:
+        return max(DELAY_MIN, min(3000, int(DELAY.read_text())))
+    except (OSError, ValueError):
+        return DELAY_DEFAULT
+
+
+def set_delay(ms):
+    if ms is None:
+        print(get_delay())
+        return
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    DELAY.write_text(str(ms))  # the unit reads it at its next poll
+
+
+def get_piano_vol():
+    try:
+        return max(0, min(100, int(PIANO_VOL.read_text())))
+    except (OSError, ValueError):
+        return PIANO_VOL_DEFAULT
+
+
+def set_amp_vol(vol):
+    for _ in range(5):
+        amp(f"setPlayerCmd:vol:{vol}")
+        if int(amp_status()["vol"]) == vol:
+            return
+        time.sleep(0.2)
+    raise Failed(f"The Receiver did not take volume {vol}")
+
+
+def set_piano_vol(arg):
+    if arg is None:
+        print(get_piano_vol())
+        return
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    with locked():
+        vol = get_piano_vol() + {"up": 5, "down": -5}[arg] if arg in ("up", "down") else int(arg)
+        vol = max(0, min(100, vol))
+        PIANO_VOL.write_text(str(vol))
+        state = load_state()
+        if state.get("mode") == "piano" and not state.get("failed") and is_running("piano"):
+            set_amp_vol(vol)
+    print(vol)
+
+
+def stream_url():
+    src = run("ip", "route", "get", AMP_IP).split()
+    return f"http://{src[src.index('src') + 1]}:{PORT}/stream.flac"
+
+
+def load_state():
+    try:
+        return json.loads(STATE.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(state):
+    RUN_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = STATE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state))
+    tmp.replace(STATE)  # atomic: `status` never reads half a file
+
+
+@contextlib.contextmanager
+def locked():
+    RUN_DIR.mkdir(parents=True, exist_ok=True)
+    with open(LOCK, "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
+def is_running(mode):
+    if mode == "wifi":
+        return SINK in sinks() and unit_active()
+    if mode == "earbuds":
+        return earbuds_sink() is not None
+    try:
+        # Short: the bar polls this, and each new bar instance shows white until it answers.
+        return amp_status(timeout=1).get("mode") == LINE_IN
+    except Exception:  # unreachable or a garbled answer: not known to play the piano
+        return False
+
+
+def ours_sink(name):
+    return name == SINK or name.startswith(EARBUDS_SINK_PREFIX)
+
+
+def restore_sink(prev):
+    have = [s for s in sinks() if not ours_sink(s)]
+    if prev not in have:
+        prev = have[0] if have else None
+    if prev:
+        run("pactl", "set-default-sink", prev, check=False)
+        move_all_streams(prev)
+
+
+# --- Starting each mode (raise Failed), and undoing it ----------------------------------------
+
+def start_wifi(state):
+    try:
+        amp_status()
+    except Exception as e:
+        raise Failed(f"Receiver not reachable at {AMP_IP}: {e}")
+    run("systemctl", "--user", "reset-failed", UNIT, check=False)
+    # CPUWeight: builds at load 50 starved the pump and the amp ran dry (1 Dec, a Zoom class).
+    run("systemd-run", "--user", f"--unit={UNIT}", "--collect", "--quiet",
+        "-p", "Restart=on-failure", "-p", "CPUWeight=1000",
+        sys.executable, str(pathlib.Path(__file__).resolve()), "serve")
+    for _ in range(100):
+        try:
+            socket.create_connection(("127.0.0.1", PORT), timeout=0.2).close()
+            break
+        except OSError:
+            time.sleep(0.1)
+    else:
+        raise Failed("The wiim-cast unit did not start; see journalctl --user -u wiim-cast")
+
+    run("pactl", "set-default-sink", SINK)
+    move_all_streams(SINK)
+
+    PULLED.unlink(missing_ok=True)
+    url = stream_url()
+    amp("setPlayerCmd:play:" + url)
+    for _ in range(80):
+        if PULLED.exists():
+            return
+        time.sleep(0.1)
+    raise Failed(f"The amp never pulled {url} (firewall? tcp/{PORT} must be open to it)")
+
+
+def bt_powered():
+    return "Powered: yes" in run("bluetoothctl", "show", check=False, timeout=5)
+
+
+def wait_earbuds_sink(tries):
+    for _ in range(tries):
+        sink = earbuds_sink()
+        if sink:
+            return sink
+        time.sleep(0.1)
+    return None
+
+
+def start_earbuds(state):
+    # rfkill, not bluetoothctl's Powered: that still reads "yes" just after a block, so an off
+    # followed at once by a connect left Bluetooth unblocked for good (seen 27 Nov).
+    state["bt_was_blocked"] = "unblocked" not in run("rfkill", "-n", "-o", "SOFT", "list", "bluetooth")
+    save_state(state)
+    if not bt_powered():
+        run("rfkill", "unblock", "bluetooth", check=False)  # this also powers the adapter
+        for _ in range(50):
+            if bt_powered():
+                break
+            time.sleep(0.1)
+        else:
+            run("bluetoothctl", "power", "on", check=False, timeout=10)
+    # Not waited on: bluetoothctl lingers after connecting; the sink appearing is the answer.
+    conn = subprocess.Popen(["bluetoothctl", "connect", EARBUDS],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        sink = wait_earbuds_sink(150)
+    finally:
+        conn.kill()
+    if not sink:
+        raise Failed("The AirPods Pro did not connect (in their case, or held by the phone?)")
+    # Music needs A2DP; a headset (HFP) profile is mono telephone sound.
+    card = next((c for c in json.loads(run("pactl", "-f", "json", "list", "cards"))
+                 if c.get("name") == EARBUDS_CARD), {})
+    if not str(card.get("active_profile", "")).startswith("a2dp"):
+        run("pactl", "set-card-profile", EARBUDS_CARD, "a2dp-sink", check=False)
+        time.sleep(0.5)  # the sink is rebuilt on the switch
+        sink = wait_earbuds_sink(50)
+        if not sink:
+            raise Failed("The AirPods Pro's sink did not come back after switching to A2DP")
+    run("pactl", "set-sink-mute", sink, "0")
+    run("pactl", "set-default-sink", sink)
+    move_all_streams(sink)
+
+
+def start_piano(state):
+    try:
+        state["amp_vol"] = int(amp_status()["vol"])
+        save_state(state)
+        amp("setPlayerCmd:switchmode:line-in")
+        for _ in range(30):
+            if amp_status().get("mode") == LINE_IN:
+                break
+            time.sleep(0.1)
+        else:
+            raise Failed("The Receiver did not switch to Line In")
+        set_amp_vol(get_piano_vol())
+    except (OSError, http.client.HTTPException, ValueError, KeyError) as e:
+        raise Failed(f"Receiver not reachable at {AMP_IP}: {e}")
+
+
+START = {"wifi": start_wifi, "earbuds": start_earbuds, "piano": start_piano}
+
+
+def undo(state):
+    """Undo what `state` set up. Each step checks first, so it is safe on a half-started mode."""
+    mode = state.get("mode")
+    if mode == "wifi":
+        try:
+            # Stop the amp only while it still plays our stream, not whatever came after.
+            if ours(amp_status(timeout=2)):
+                amp("setPlayerCmd:stop", timeout=2)
+        except Exception:  # unreachable: nothing to stop there
+            pass
+        run("systemctl", "--user", "stop", UNIT, check=False)
+    if mode in ("wifi", "earbuds"):
+        restore_sink(state.get("prev_sink"))
+    if mode == "earbuds":
+        try:
+            run("bluetoothctl", "disconnect", EARBUDS, check=False, timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
+        if state.get("bt_was_blocked"):
+            run("rfkill", "block", "bluetooth", check=False)
+    if mode == "piano":
+        try:
+            # Back to the network input only if nobody has picked another input since.
+            if amp_status(timeout=2).get("mode") == LINE_IN:
+                amp("setPlayerCmd:switchmode:wifi", timeout=2)
+            if "amp_vol" in state:
+                amp(f"setPlayerCmd:vol:{state['amp_vol']}", timeout=2)
+        except Exception:  # unreachable: it keeps Line In and the volume until it is back
+            pass
+
+
+def select(target):
+    """Leave the current mode and start `target` (a MODES entry, or "off"). Hold the lock."""
+    old = load_state()
+    if old.get("mode") == target and not old.get("failed") and is_running(target):
+        refresh_bar()
+        return
+    save_state({"mode": target})  # status shows "busy <target>" from here
+    refresh_bar()
+    undo(old)
+    if target == "off":
+        STATE.unlink(missing_ok=True)
+        refresh_bar()
+        return
+    prev = run("pactl", "get-default-sink")
+    state = {"mode": target, "prev_sink": old.get("prev_sink") if ours_sink(prev) else prev}
+    save_state(state)
+    try:
+        START[target](state)
+    except Exception as e:  # anything: never leave a mode half on
+        undo(state)
+        save_state({"mode": target, "failed": str(e)})
+        print(e, file=sys.stderr)
+        refresh_bar()
+        sys.exit(1)
+    refresh_bar()
+
+
+def status():
+    """'<on|off|missing|busy> <mode>'; missing: selected but failed, or dropped since."""
+    RUN_DIR.mkdir(parents=True, exist_ok=True)
+    with open(LOCK, "a") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return f"busy {load_state().get('mode', 'off')}"
+        state = load_state()
+        mode = state.get("mode")
+        if mode not in MODES:
+            return "off off"
+        if state.get("failed") or not is_running(mode):
+            return f"missing {mode}"
+        return f"on {mode}"
+
+
+# --- The unit: volume sync, and the stream server the amp pulls over Wi-Fi -------------------
+
+class Feed:
+    """What the pump has passed to the encoder, and what the Servo asks of it."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.conn = 0      # counts the amp's connections; the rest is the newest one's
+        self.sent = 0      # frames passed on
+        self.adjust = 0    # frames to drop (> 0), or of silence to add (< 0)
+        self.idle = False  # the amp is paused: silence is dropped, other sound wakes it
+        self.wake_at = 0   # sound before this is the paused player's tail: dropped too
+        self.wake = None   # what other sound calls while idle
+        self.pad = 0       # frames of silence to send first once sending starts again
+        self.stretch = 0   # frames to take out (> 0) or put in (< 0) by resampling, unheard
+        self.rate = STRETCH_RATE  # how fast
+        self.got = 0       # frames the pump has taken from the capture and dealt with
+        # The sink runs on the system clock, so the capture's frame count less the time (ms) has
+        # a fixed upper bound: its running max (per capture) is when the sink made the frames.
+        self.lead = None
+
+
+FEED = Feed()
+
+
+class Line:
+    """The pump's PCM on its way to the encoder: resampled by what FEED.stretch asks, and
+    faded at splices. Frames are float32 (n, 2); `buf[pos]` is the next one to go out."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.buf = numpy.zeros((SINC_HALF, 2), numpy.float32)
+        self.pos = float(SINC_HALF)
+        self.fade_in = FADE
+
+    def push(self, chunk):
+        pcm = numpy.frombuffer(chunk, numpy.int16).reshape(-1, 2).astype(numpy.float32)
+        self.buf = numpy.concatenate((self.buf, pcm))
+
+    def pull(self, hold=FADE):
+        """What can go out now, keeping `hold` frames (plus the filter's reach) back."""
+        end = len(self.buf) - hold - SINC_HALF
+        if end <= self.pos:
+            return b""
+        with FEED.lock:
+            left = FEED.stretch
+        if not left and self.pos.is_integer():
+            out = self.buf[int(self.pos):end]
+            self.pos = float(end)
+        else:
+            rate = 1 + math.copysign(FEED.rate, left) if left else 1.0
+            n = int((end - self.pos) / rate)
+            if n < 1:
+                return b""
+            taken = n * (rate - 1)  # frames taken out (> 0) or put in (< 0) by this pull
+            if abs(taken) >= abs(left):
+                # The last pull of a stretch (or of a phase a pause left): it lands on a whole
+                # frame, so plain copying takes over again.
+                rate, taken = (round(self.pos + n + left) - self.pos) / n, left
+            at = self.pos + numpy.arange(n) * rate
+            out = self.sinc(at)
+            self.pos += n * rate
+            if abs(self.pos - round(self.pos)) < 1e-6:
+                self.pos = float(round(self.pos))
+            if left:
+                with FEED.lock:
+                    FEED.stretch = 0 if taken == left else FEED.stretch - taken
+        out = out.copy()
+        if self.fade_in:
+            k = min(self.fade_in, len(out))
+            ramp = numpy.arange(FADE - self.fade_in, FADE - self.fade_in + k) / FADE
+            out[:k] *= ramp[:, None]
+            self.fade_in -= k
+        cut = int(self.pos) - SINC_HALF
+        self.buf, self.pos = self.buf[cut:], self.pos - cut
+        return numpy.clip(numpy.round(out), -32768, 32767).astype(numpy.int16).tobytes()
+
+    TAPS = numpy.arange(-SINC_HALF + 1, SINC_HALF + 1)
+    PHASES = 1024  # the fraction is rounded to 1/PHASES of a frame: far below hearing
+
+    @staticmethod
+    def table():
+        x = Line.TAPS[None, :] - (numpy.arange(Line.PHASES + 1) / Line.PHASES)[:, None]
+        w = (numpy.sinc(x * 0.95) * (0.42 + 0.5 * numpy.cos(numpy.pi * x / SINC_HALF)
+                                     + 0.08 * numpy.cos(2 * numpy.pi * x / SINC_HALF)))
+        return (w / w.sum(axis=1, keepdims=True)).astype(numpy.float32)
+
+    def sinc(self, at):
+        base = numpy.floor(at).astype(numpy.int64)
+        w = SINC_TABLE[numpy.round((at - base) * self.PHASES).astype(numpy.int64)]
+        return numpy.matmul(w[:, None, :], self.buf[base[:, None] + self.TAPS[None, :]])[:, 0]
+
+    def splice(self):
+        """All held back, faded out: what goes before a splice. What follows is faded in."""
+        out = numpy.frombuffer(self.pull(hold=0), numpy.int16).reshape(-1, 2).astype(numpy.float32)
+        if len(out):
+            out *= numpy.linspace(1, 0, len(out), endpoint=False)[:, None]
+        self.reset()
+        return out.astype(numpy.int16).tobytes()
+
+
+SINC_TABLE = Line.table()
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def _headers(self):
+        # Only the amp may pull the stream: it is all of the laptop's audio.
+        if self.client_address[0] not in (AMP_IP, "127.0.0.1"):
+            self.send_error(403)
+            return False
+        if self.path != "/stream.flac":
+            self.send_error(404)
+            return False
+        self.send_response(200)
+        self.send_header("Content-Type", "audio/flac")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        # DLNA renderers like this flag for a live, unseekable stream.
+        self.send_header("transferMode.dlna.org", "Streaming")
+        self.send_header("contentFeatures.dlna.org",
+                         "DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000")
+        self.end_headers()
+        return True
+
+    def do_HEAD(self):
+        self._headers()
+
+    def do_GET(self):
+        if not self._headers():
+            return
+        if self.client_address[0] == AMP_IP:
+            PULLED.touch()
+        with FEED.lock:
+            FEED.conn += 1
+            conn = FEED.conn
+            FEED.sent = FEED.adjust = FEED.pad = FEED.stretch = FEED.got = 0
+            FEED.lead = None
+            FEED.idle = False
+        # Two ffmpegs with the pump between them: it works on PCM, where frames can be dropped
+        # or added; FLAC because it has no length (a WAV header ends after ~6 h).
+        def capture():
+            return subprocess.Popen(
+                ["ffmpeg", "-hide_banner", "-loglevel", "error",
+                 # 1024-frame fragments: the graph runs at quantum 1024 (21 ms) instead of 256,
+                 # so PipeWire (not realtime here) has 4x the time per cycle. At 1920 bytes it
+                 # set quantum 256 and the wiim nodes xrunned under load (29 Nov): crackle.
+                 "-f", "pulse", "-fragment_size", "4096", "-i", f"{SINK}.monitor",
+                 # timestamps from the sample count: pulse's jump back after a resume from sleep,
+                 # and ffmpeg then logged ~100 errors a second (28 Nov)
+                 "-af", "asetpts=N/SR/TB",
+                 "-ac", "2", "-ar", "48000", "-f", "s16le", "-flush_packets", "1", "pipe:1"],
+                stdout=subprocess.PIPE, stdin=subprocess.DEVNULL)
+
+        caps = [capture()]
+        enc = subprocess.Popen(
+            ["ffmpeg", "-hide_banner", "-loglevel", "error",
+             "-f", "s16le", "-ar", "48000", "-ac", "2", "-i", "pipe:0",
+             "-c:a", "flac", "-compression_level", "0", "-frame_size", "1152",
+             "-flush_packets", "1", "-f", "flac", "pipe:1"],
+            stdout=subprocess.PIPE, stdin=subprocess.PIPE)
+
+        def pump():
+            rest = b""
+            line = Line()
+            cut_off = False  # the line is faded out: the next sound fades in
+
+            def send(pcm):
+                if pcm:
+                    enc.stdin.write(pcm)
+                    enc.stdin.flush()
+                    FEED.sent += len(pcm) // 4
+
+            def splice():
+                nonlocal cut_off
+                if not cut_off:
+                    send(line.splice())
+                    cut_off = True
+
+            read = 0  # frames from the current capture
+            try:
+                while FEED.conn == conn:
+                    data = caps[-1].stdout.read1(16384)
+                    now = time.monotonic() * 1000
+                    if not data:
+                        # The sink went (keep_sink makes a new one): capture it again, and the
+                        # amp plays on from its buffer meanwhile.
+                        splice()
+                        caps[-1].wait()
+                        for _ in range(50):
+                            if FEED.conn != conn or SINK in sinks():
+                                break
+                            time.sleep(0.1)
+                        else:
+                            return
+                        caps.append(capture())
+                        read = 0
+                        FEED.lead = None
+                        continue
+                    data = rest + data
+                    cut = len(data) - len(data) % 4  # whole frames only
+                    chunk, rest = data[:cut], data[cut:]
+                    took = len(chunk) // 4
+                    read += took
+                    if FEED.lead is None or read / 48 - now > FEED.lead:
+                        FEED.lead = read / 48 - now
+                    try:
+                        with FEED.lock:
+                            adjust = FEED.adjust
+                            drop = max(0, min(adjust, len(chunk) // 4))
+                            FEED.adjust = adjust - drop if adjust > 0 else 0
+                        if adjust < 0:
+                            splice()
+                            send(bytes(-adjust * 4))
+                        elif drop:
+                            splice()
+                            chunk = chunk[drop * 4:]
+                        if FEED.idle:
+                            if chunk.count(0) == len(chunk):
+                                splice()
+                                continue
+                            if time.monotonic() < FEED.wake_at:
+                                end = len(chunk.rstrip(b"\0"))
+                                line.push(chunk[:end + -end % 4])
+                                cut_off = False
+                                send(line.pull())
+                                continue
+                            threading.Thread(target=FEED.wake, daemon=True).start()
+                        if FEED.pad and not FEED.idle:
+                            splice()
+                            with FEED.lock:
+                                pad, FEED.pad = FEED.pad, 0
+                            send(bytes(pad * 4))
+                        if not chunk:
+                            continue
+                        line.push(chunk)
+                        cut_off = False
+                        send(line.pull())
+                    finally:
+                        FEED.got += took
+            except (OSError, ValueError):
+                pass
+
+        threading.Thread(target=pump, daemon=True).start()
+        try:
+            while chunk := enc.stdout.read1(16384):
+                self.wfile.write(chunk)
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            for p in (*caps, enc):
+                p.kill()
+                p.wait()
+
+    def log_message(self, fmt, *args):
+        sys.stderr.write("%s %s\n" % (self.address_string(), fmt % args))
+
+
+class VolumeSync:
+    """The wiim sink's volume and mute are the amp's, both ways.
+
+    Laptop -> amp on every sink change event; amp -> laptop from the Servo's poll each second
+    (its app, the remote, the knob). `known` is the last value both sides agreed on, so neither
+    echoes back.
+    """
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.known = None  # (volume 0-100, muted)
+
+    def sink(self):
+        out = run("pactl", "get-sink-volume", SINK, check=False)
+        pct = re.findall(r"(\d+)%", out)
+        mute = run("pactl", "get-sink-mute", SINK, check=False).endswith("yes")
+        return (min(100, int(pct[0])), mute) if pct else None
+
+    def push(self):
+        with self.lock:
+            cur = self.sink()
+            if not cur or cur == self.known:
+                return
+            if self.known is None or cur[0] != self.known[0]:
+                amp(f"setPlayerCmd:vol:{cur[0]}")
+            if self.known is None or cur[1] != self.known[1]:
+                amp(f"setPlayerCmd:mute:{int(cur[1])}")
+            self.known = cur
+
+    def pull(self, st):
+        with self.lock:
+            cur = (int(st["vol"]), st.get("mute") == "1")
+            if cur == self.known:
+                return
+            self.known = cur
+            run("pactl", "set-sink-volume", SINK, f"{cur[0]}%", check=False)
+            run("pactl", "set-sink-mute", SINK, str(int(cur[1])), check=False)
+
+    def watch_laptop(self):
+        sub = subprocess.Popen(["pactl", "subscribe"], stdout=subprocess.PIPE, text=True)
+        for line in sub.stdout:
+            if "'change' on sink #" in line:
+                try:
+                    self.push()
+                except Exception as e:
+                    print(f"volume push: {e}", file=sys.stderr)
+
+
+class Servo:
+    """Keeps the amp's delay short and the sink's reported delay true; pauses it with players.
+
+    Once a second: delay = audio fed to the amp - audio it has played (`curpos`) + CURPOS_LAG.
+    STRETCH_MAX off get_delay() (the start), the pump drops or adds the difference at once.
+    Else the delay is held at the reported figure, which players took when they started, by
+    resampling; it moves to get_delay() only at a pause (see PAUSE_LOSS), so a new
+    `wiim-cast delay` takes effect there.
+    Media tells it of pause, play and seek. While paused, silence is not sent and any other
+    sound resumes the amp; a pause longer than PAUSE_MAX ends in flush().
+    """
+
+    def __init__(self, sync):
+        self.sync = sync
+        self.lock = threading.Lock()
+        self.settle = 0       # no measuring before this: a start or a correction is settling
+        self.lost = 0         # polls in a row whose curpos made no sense
+        self.conn = 0
+        self.window = collections.deque(maxlen=8)
+        self.cut = False      # the start's hard cut made (per stream)
+        self.base = 0         # ms the amp's curpos jumped, all told (per stream)
+        self.last = None      # the last measured delay, ms
+        self.reported = None
+        self.hold = 0         # ms the amp's next resume waits
+        self.paused_at = 0
+        self.stale = False    # seeked while paused: the amp's buffer is from before
+        self.mute_lock = threading.Lock()
+        self.mute_until = 0
+        self.muting = False
+        self.unmuted = 0      # when mute_for last ended; inf while it runs
+        self.sink = next(s["index"] for s in json.loads(run("pactl", "-f", "json", "list", "sinks"))
+                         if s["name"] == SINK)
+        FEED.wake = self.resume
+
+    def report(self, ms):
+        if self.reported is None or abs(ms - self.reported) >= 8:
+            run("pw-cli", "s", SINK, "ProcessLatency", f"{{ ns = {int(ms - PLAYER_LEAD) * 1000000} }}")
+            self.reported = ms
+
+    def pause(self):
+        """A player paused: pause the amp, so it stops now and not a delay later.
+
+        Its buffer is kept: resumed, it goes on at once from where it was heard to stop.
+        """
+        with self.lock:
+            if FEED.idle or self.reported is None or FEED.conn == 0:
+                return
+            left = self.reported - PAUSE_LOSS
+            self.hold = min(RESUME_HOLD, max(0, get_delay() - left))
+            with FEED.lock:
+                self.paused_at = time.monotonic()  # before idle: poll() reads both unlocked
+                FEED.idle = True
+                FEED.wake_at = time.monotonic() + WAKE_GRACE
+                FEED.stretch = 0  # the delay is measured anew after the resume
+            amp("setPlayerCmd:pause", timeout=2)
+            self.report(left + self.hold)
+            self.stale = False
+
+    def resume(self):
+        """A player plays again, or other audio came: the amp goes on from its buffer."""
+        with self.lock:
+            if not FEED.idle:
+                return
+            FEED.idle = False  # first: what the stream sends from here on is wanted
+            try:
+                time.sleep(self.hold / 1000)
+                amp("setPlayerCmd:resume", timeout=2)
+            except Exception:
+                FEED.idle = True
+                raise
+            self.settle = time.monotonic() + RESUME_SETTLE
+            if self.stale:  # seeked while paused: what the amp holds is from before
+                threading.Thread(target=self.mute_for, args=(self.reported,), daemon=True).start()
+
+    def seeked(self):
+        """After a seek the amp still holds a delay's worth from before it: not to be heard."""
+        if FEED.idle:
+            self.stale = True
+        else:
+            self.mute_for(self.reported or get_delay())
+
+    def mute_for(self, ms):
+        """Mute the amp for ms from now; a call while muted extends it (Brave sends a burst of
+        Seeked when its stream moves to another sink, seen 28 Nov)."""
+        with self.mute_lock:
+            self.mute_until = max(self.mute_until, time.monotonic() + ms / 1000)
+            if self.muting:
+                return
+            self.muting = True
+        with self.sync.lock:  # the volume sync must not carry this mute to the laptop
+            muted = bool(self.sync.known and self.sync.known[1])
+            self.unmuted = float("inf")
+            try:
+                amp("setPlayerCmd:mute:1", timeout=2)
+                while True:
+                    with self.mute_lock:
+                        left = self.mute_until - time.monotonic()
+                        if left <= 0:
+                            self.muting = False
+                            break
+                    time.sleep(left)
+            finally:
+                self.muting = False
+                if not muted:
+                    amp("setPlayerCmd:mute:0", timeout=2)
+                self.unmuted = time.monotonic()
+
+    def flush(self):
+        """End a long pause: play the amp's buffer out muted, then send silence again.
+
+        The amp reconnects after ~12 s without data (measured 27 Nov), and what it held from
+        before the pause must not be heard whenever that happens.
+        """
+        with self.lock:
+            if not FEED.idle:
+                return
+            with FEED.lock:
+                FEED.pad = max(0, get_delay() - DELAY_DRY) * 48
+                FEED.idle = False
+            amp("setPlayerCmd:resume", timeout=2)
+            self.stale = False
+            self.settle = time.monotonic() + 1
+        self.mute_for(get_delay())
+
+    def poll(self):
+        asked = time.monotonic()
+        burst = []
+        for _ in range(CURPOS_BURST):
+            st = amp_status(timeout=2)
+            # The amp read curpos at some moment of the request; taken as at its end, it can only
+            # be behind, so its upper envelope holds even when a request is slow. fed: what the
+            # pump put in or took out, so far (with sent counted first, a reading between the
+            # two is high: the burst's lowest is the true one).
+            burst.append((time.monotonic() * 1000, (FEED.sent - FEED.got) / 48, int(st["curpos"])))
+            time.sleep(0.012)
+        ahead = FEED.sent / 48 - int(st["curpos"])  # rough, for the sanity check only
+        # A status from before a mute_for ended still shows its mute: carried to the laptop, it
+        # came back as a laptop mute and stuck (seen 28 Nov).
+        if asked > self.unmuted:
+            self.sync.pull(st)
+        if FEED.conn != self.conn:
+            self.conn = FEED.conn
+            self.report(DELAY_START)
+            self.settle = time.monotonic() + 1.5
+            self.cut = False      # the start's hard cut not made yet
+            self.base = 0         # ms the amp's curpos jumped since, all told
+        if FEED.idle and time.monotonic() - self.paused_at > PAUSE_MAX:
+            self.flush()
+        sane = 0 <= ahead <= 6000
+        playing = st.get("status") == "play"
+        if not playing or time.monotonic() < self.settle or not sane:
+            self.window.clear()
+            self.last = None
+            # curpos runs on across a reconnect, so the delay cannot be told: start the stream anew.
+            self.lost = self.lost + 1 if playing and not sane and not FEED.idle and ours(st) else 0
+            if self.lost >= 10:
+                self.lost = 0
+                amp("setPlayerCmd:play:" + stream_url())
+            return
+        self.lost = 0
+        if FEED.idle or FEED.lead is None:
+            return
+        self.window.append(burst)
+        if len(self.window) < 4:
+            return
+        samples = [s for b in self.window for s in b]
+        # The amp's position moves in steps and lags: its freshest reading is its upper envelope.
+        # The frames' time is the capture's (FEED.lead), not when the pump got them: the capture
+        # falls behind by 20-40 ms now and then and stays so (29 Nov), and timed by the pump
+        # the delay dived by as much, while the mic heard no change; the stretch it set off
+        # was heard, and Brave's picture moved with each report.
+        fed = min(f for t, f, c in burst)  # moves with a stretch: the latest burst's
+        delay = FEED.lead + fed - max(c - t for t, f, c in samples) + CURPOS_LAG - self.base
+        last, self.last = self.last, delay
+        if last is not None and abs(delay - last) > CURPOS_JUMP and last >= DELAY_DRY + 35:
+            print(f"amp position jumped {delay - last:+.0f} ms: not a delay change", file=sys.stderr)
+            self.base += delay - last
+            self.last = delay = last
+        target = get_delay()
+        if abs(delay - target) >= STRETCH_MAX:
+            if self.cut:
+                # Only the start is cut. Cut again later, every 30 s for 3 hours (1 Dec), the
+                # amp held 560-650 ms while this read ~1400: each cut ran it dry, a gap and a
+                # click. Nor restart the stream: curpos runs on across it.
+                print(f"delay {delay:.0f} ms off a running stream: measure rebased", file=sys.stderr)
+                self.base += delay - self.reported
+                self.last = None
+                return
+            self.cut = True
+            print(f"delay {delay:.0f} ms, correcting to {target}", file=sys.stderr)
+            with FEED.lock:
+                FEED.adjust += round((delay - target) * 48)
+                FEED.stretch = 0
+            self.window.clear()
+            self.last = None
+            self.settle = time.monotonic() + 3
+            self.report(target)
+            return
+        off = delay - self.reported
+        with FEED.lock:
+            if FEED.stretch:  # aim the stretch under way at what is left of it
+                FEED.stretch = round(off * 48) if abs(off) >= 2 else 0
+            elif abs(off) > STRETCH_BAND:
+                FEED.rate = RESYNC_RATE if abs(off) > RESYNC else STRETCH_RATE
+                FEED.stretch = round(off * 48)
+                print(f"delay {delay:.0f} ms, stretching to {self.reported:.0f}", file=sys.stderr)
+
+    def watch_amp(self):
+        while True:
+            # Four polls make a figure: quick ones while a start or a correction waits for it.
+            time.sleep(0.1 if time.monotonic() < self.settle + 1 else 1)
+            try:
+                self.poll()
+            except Exception as e:
+                print(f"amp poll: {e}", file=sys.stderr)
+
+
+class Media:
+    """Pause, play and seek of the players whose audio goes to the wiim sink, from MPRIS.
+
+    Their streams say nothing: Brave keeps its stream open and sends silence while paused
+    (seen 27 Nov), so only the player's own PlaybackStatus and Seeked tell a pause from a
+    quiet scene. A player counts when its process is an ancestor of a wiim stream's (Brave
+    plays from a child process).
+
+    Brave also sends Seeked at each play and pause and three more ~0.27 s apart after them
+    (seen 28 Nov), each at where it already is: only a Position away from where the player
+    should be counts as a seek.
+    """
+
+    def __init__(self, servo):
+        self.servo = servo
+        self.status = {}  # bus name -> PlaybackStatus
+        self.where = {}   # bus name -> (Position in s, time.monotonic() then)
+
+    def position(self, sender):
+        try:
+            return self.bus.call_sync(
+                sender, "/org/mpris/MediaPlayer2", "org.freedesktop.DBus.Properties", "Get",
+                GLib.Variant("(ss)", ("org.mpris.MediaPlayer2.Player", "Position")),
+                None, 0, 500, None).unpack()[0] / 1e6
+        except Exception:
+            return None
+
+    def jumped(self, sender, pos):
+        """Whether the player is at pos by a seek, not by playing on from where it was."""
+        now = time.monotonic()
+        prev = self.where.get(sender)
+        self.where[sender] = (pos, now)
+        if prev is None:
+            return False
+        expected = prev[0] + (now - prev[1] if self.status.get(sender) == "Playing" else 0)
+        return abs(pos - expected) > SEEK_JUMP
+
+    def feeds_wiim(self, sender):
+        try:
+            pid = self.bus.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                                     "GetConnectionUnixProcessID", GLib.Variant("(s)", (sender,)),
+                                     None, 0, 1000, None).unpack()[0]
+        except Exception:
+            return False
+        for s in json.loads(run("pactl", "-f", "json", "list", "sink-inputs") or "[]"):
+            if s["sink"] != self.servo.sink:
+                continue
+            p = int(s["properties"].get("application.process.id", 0))
+            while p > 1:
+                if p == pid:
+                    return True
+                try:
+                    stat = pathlib.Path(f"/proc/{p}/stat").read_text()
+                except OSError:
+                    break
+                p = int(stat.rsplit(")", 1)[1].split()[1])
+        return False
+
+    def on_status(self, conn, sender, path, iface, signal, params):
+        changed = params.unpack()[1]
+        if "PlaybackStatus" not in changed:
+            return
+        self.status[sender] = changed["PlaybackStatus"]
+        pos = self.position(sender)
+        if pos is not None:
+            self.where[sender] = (pos, time.monotonic())
+        try:
+            if not self.feeds_wiim(sender):
+                return
+            if changed["PlaybackStatus"] == "Playing":
+                self.servo.resume()
+            elif not any(st == "Playing" and self.feeds_wiim(s) for s, st in self.status.items() if s != sender):
+                self.servo.pause()
+        except Exception as e:
+            print(f"media {changed['PlaybackStatus']}: {e}", file=sys.stderr)
+
+    def play(self, sender):
+        try:
+            self.bus.call_sync(sender, "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player",
+                               "Play", None, None, 0, 1000, None)
+        except Exception as e:
+            print(f"media play: {e}", file=sys.stderr)
+
+    def on_seek(self, conn, sender, path, iface, signal, params):
+        try:
+            if self.jumped(sender, params.unpack()[0] / 1e6) and self.feeds_wiim(sender):
+                threading.Thread(target=self.servo.seeked, daemon=True).start()
+        except Exception as e:
+            print(f"media seek: {e}", file=sys.stderr)
+
+    def run(self):
+        self.bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+        self.bus.signal_subscribe(None, "org.freedesktop.DBus.Properties", "PropertiesChanged",
+                                  "/org/mpris/MediaPlayer2", None, 0, self.on_status)
+        self.bus.signal_subscribe(None, "org.mpris.MediaPlayer2.Player", "Seeked",
+                                  "/org/mpris/MediaPlayer2", None, 0, self.on_seek)
+        names = self.bus.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                                   "ListNames", None, None, 0, 1000, None).unpack()[0]
+        for name in names:
+            if name.startswith("org.mpris.MediaPlayer2."):
+                try:
+                    owner = self.bus.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus",
+                                               "org.freedesktop.DBus", "GetNameOwner",
+                                               GLib.Variant("(s)", (name,)), None, 0, 1000, None).unpack()[0]
+                    self.status[owner] = self.bus.call_sync(
+                        name, "/org/mpris/MediaPlayer2", "org.freedesktop.DBus.Properties", "Get",
+                        GLib.Variant("(ss)", ("org.mpris.MediaPlayer2.Player", "PlaybackStatus")),
+                        None, 0, 1000, None).unpack()[0]
+                except Exception:
+                    pass
+        GLib.MainLoop().run()
+
+
+def start_sink():
+    """The wiim sink: pw-loopback, a child of the unit, whose capture side is an Audio/Sink."""
+    loop = subprocess.Popen(
+        ["pw-loopback", "-n", SINK,
+         "--capture-props", f"media.class=Audio/Sink node.name={SINK}"
+         ' node.description="WiiM Receiver (Wi-Fi)" monitor.channel-volumes=false'
+         " state.restore-props=false",
+         "--playback-props", f"node.name={SINK_OUT} node.autoconnect=false"])
+    for _ in range(50):
+        if SINK in sinks():
+            break
+        time.sleep(0.1)
+    else:
+        loop.kill()
+        sys.exit("the wiim sink did not appear")
+    run("pw-cli", "s", SINK, "ProcessLatency", f"{{ ns = {DELAY_START * 1000000} }}")
+    return loop
+
+
+def keep_sink(loop, servo, media):
+    """pw-loopback was SIGKILLed twice (28 and 29 Nov; sender unknown, no root to trace it):
+    the sink went, the streams fell to the speaker, and Brave paused YouTube. So a new sink
+    is made at once, the streams moved back, the delay reported again, and players that were
+    playing and paused within PLAY_BACK of the loss are played again."""
+    while True:
+        code = loop.wait()
+        lost = time.monotonic()
+        playing = [s for s, st in media.status.items() if st == "Playing"]
+        print(f"pw-loopback ended ({code}): making the sink again", file=sys.stderr, flush=True)
+        # Under the volume lock: the new sink starts at its own level, which a push would send
+        # to the amp. It gets the level both sides agreed on first.
+        with servo.sync.lock:
+            try:
+                loop = start_sink()
+            except SystemExit as e:
+                print(e, file=sys.stderr, flush=True)
+                os._exit(1)
+            if servo.sync.known:
+                run("pactl", "set-sink-volume", SINK, f"{servo.sync.known[0]}%", check=False)
+                run("pactl", "set-sink-mute", SINK, str(int(servo.sync.known[1])), check=False)
+        servo.sink = next((s["index"] for s in json.loads(run("pactl", "-f", "json", "list", "sinks"))
+                           if s["name"] == SINK), None)
+        if servo.sink is None:  # gone again already: loop.wait() returns at once, make it anew
+            continue
+        run("pactl", "set-default-sink", SINK, check=False)
+        move_all_streams(SINK)
+        if servo.reported is not None:
+            run("pw-cli", "s", SINK, "ProcessLatency",
+                f"{{ ns = {int(servo.reported - PLAYER_LEAD) * 1000000} }}", check=False)
+        while time.monotonic() - lost < PLAY_BACK:
+            for s in [s for s in playing if media.status.get(s) == "Paused"]:
+                playing.remove(s)
+                print(f"sink lost: playing {s} again", file=sys.stderr, flush=True)
+                media.play(s)
+            time.sleep(0.1)
+
+
+def serve():
+    loop = start_sink()
+    sync = VolumeSync()
+    servo = Servo(sync)
+    media = Media(servo)
+    try:
+        sync.pull(amp_status(timeout=2))  # agree on the amp's value first: the laptop side was set from it
+    except Exception as e:
+        print(f"volume pull: {e}", file=sys.stderr)
+    threading.Thread(target=sync.watch_laptop, daemon=True).start()
+    threading.Thread(target=servo.watch_amp, daemon=True).start()
+    threading.Thread(target=media.run, daemon=True).start()
+    threading.Thread(target=keep_sink, args=(loop, servo, media), daemon=True).start()
+    srv = http.server.ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    srv.daemon_threads = True
+    if run("systemctl", "--user", "show", UNIT, "-p", "NRestarts", "--value", check=False) not in ("", "0"):
+        threading.Thread(target=rejoin, daemon=True).start()
+    srv.serve_forever()
+
+
+def rejoin():
+    """Restarted after the unit itself failed: the sink is a new one, the amp stopped with the old."""
+    print("restarted: taking the streams and the amp back", file=sys.stderr)
+    run("pactl", "set-default-sink", SINK, check=False)
+    move_all_streams(SINK)
+    amp("setPlayerCmd:play:" + stream_url())
+
+
+def main():
+    args = sys.argv[1:] or ["help"]
+    cmd, arg = args[0], (args[1] if len(args) > 1 else None)
+    if len(args) > 2:
+        cmd = "help"
+    if cmd == "delay" and (arg is None or arg.isdigit()):
+        set_delay(int(arg) if arg else None)
+    elif cmd == "piano-volume" and (arg is None or arg.isdigit() or arg in ("up", "down")):
+        set_piano_vol(arg)
+    elif cmd == "on" and arg in MODES:
+        with locked():
+            select(arg)
+    elif cmd == "off" and not arg:
+        with locked():
+            select("off")
+    elif cmd == "status" and not arg:
+        print(status())
+    elif cmd == "serve" and not arg:
+        serve()
+    else:
+        print(__doc__)
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()

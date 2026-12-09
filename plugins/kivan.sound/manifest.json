@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "kivan.sound",
+  "name": "Sound picker",
+  "version": "1.0.0",
+  "author": "kivan",
+  "description": "Pick where the sound goes (laptop, WiiM over Wi-Fi, AirPods Pro, piano on the WiiM Line In): hold Super+Shift, tap R to move, let go to switch. Runs wiim-cast.",
+  "kinds": [
+    "panel"
+  ],
+  "keepLoaded": true,
+  "entryPoints": {
+    "panel": "Picker.qml"
+  }
+}
