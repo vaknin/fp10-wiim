@@ -1,6 +1,6 @@
 // Search a piece and have the piano play it: a picker over `piano-play` (~/.local/bin).
 //
-// SUPER + SHIFT + P opens it. Type to search the library (MAESTRO and piano-midi.de, classical;
+// SUPER + SHIFT + P opens it. Type to search the library (piano-midi.de, classical;
 // every word must match), Up/Down to move, Enter to play. For what plays: Ctrl+P pauses/resumes
 // (Ctrl+Space is Omarchy's terminal key), Ctrl+Left/Right slows/speeds it by 10 % (10-300 %),
 // Ctrl+N skips to the radio's next pick, Ctrl+S stops. Ctrl+R turns the radio on/off (on: when a
@@ -40,7 +40,7 @@ Item {
   readonly property string runtimeDir: Quickshell.env("XDG_RUNTIME_DIR") || "/run/user/1000"
   readonly property int maxResults: 300
   readonly property var sourceNames: ({
-    "local": "my file", "maestro": "MAESTRO", "piano-midi": "piano-midi.de"
+    "local": "my file", "piano-midi": "piano-midi.de"
   })
 
   function loadResults(raw) {

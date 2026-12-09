@@ -12,6 +12,6 @@ for _, key in ipairs({ "Super_L", "Super_R", "Shift_L", "Shift_R" }) do
     { release = true, transparent = true, ignore_mods = true, non_consuming = true })
 end
 
--- Have the piano play a piece: search the library (MAESTRO, piano-midi.de, ~/Music/midi), Enter plays it on the
+-- Have the piano play a piece: search the library (piano-midi.de, ~/Music/midi), Enter plays it on the
 -- FP-10 over Bluetooth MIDI, heard through the WiiM (kivan.pianoplay, ~/.local/bin/piano-play).
 o.bind("SUPER + SHIFT + P", "Piano player: search a piece, the piano plays it", { panel = "kivan.pianoplay" })

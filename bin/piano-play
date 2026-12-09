@@ -6,14 +6,12 @@ playing first puts `wiim-cast` in piano mode. The picker is the kivan.pianoplay 
 (SUPER + SHIFT + P), which searches through `search`.
 
 The library (~/.local/share/piano-play/library.db, SQLite with an FTS5 index, built by `index`),
-classical only (the jazz sets, PiJAMA and Doug McKenzie, were removed at Aviv's ask, 8 Dec):
-  maestro     MAESTRO v3 (Google Magenta, CC BY-NC-SA): 1,276 performances by Piano-e-Competition
-              pianists, recorded on Disklaviers: real playing, the best quality here.
+classical only (the jazz sets, PiJAMA and Doug McKenzie, and MAESTRO's Piano-e-Competition
+recordings, were removed at Aviv's ask, 8-9 Dec):
   piano-midi  piano-midi.de (Bernd Krueger, CC BY-SA): ~340 classical pieces, sequenced with
               dynamics and pedal; downloaded into ~/.cache/piano-play by `index`.
   local       any .mid under ~/Music/midi.
-Results rank by source (local, maestro, piano-midi), then text match.
-The archives are kept in ~/.local/share/piano-play/src and unpacked into lib/.
+Results rank by source (local, piano-midi), then text match.
 
 Radio (on by default; `radio on|off`, kept in ~/.local/state/piano-play.json): when a piece ends,
 the next one is picked from the piece you chose (the station), the way streaming radios do it
@@ -49,14 +47,13 @@ it is still being set up.
 Usage: piano-play search [words...] | play <id|file.mid> | pause | tempo up|down|<10-300> |
                   next | radio [on|off|toggle] | stop | status | index | release
   search prints up to 300 pieces as JSON [{id, composer, title, detail, genre, duration,
-  source}]; no words: the recently played, then MAESTRO and piano-midi. status prints the
+  source}]; no words: the recently played, then piano-midi. status prints the
   playing piece as JSON ({..., pos, at, tempo, paused, length, radio, station}: pos seconds
   into the piece at wall time `at`), or {} when none. pause toggles.
 """
 import ctypes
 import fcntl
 import concurrent.futures
-import csv
 import hashlib
 import html
 import json
@@ -82,8 +79,7 @@ DB = LIB / "library.db"
 HISTORY = LIB / "history.json"
 CACHE = pathlib.Path.home() / ".cache/piano-play"
 LOCAL = pathlib.Path.home() / "Music/midi"
-MAESTRO = LIB / "lib/maestro-v3.0.0"
-RANK = {"local": 0, "maestro": 1, "piano-midi": 2}
+RANK = {"local": 0, "piano-midi": 1}
 SETTINGS = pathlib.Path.home() / ".local/state/piano-play.json"  # {"radio": bool}
 RUN = pathlib.Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
 NOW = RUN / "piano-play.json"
@@ -125,19 +121,8 @@ def from_local():
                 p.stem.replace("_", " "), "", "", None, str(p)
 
 
-def from_maestro():
-    path = MAESTRO / "maestro-v3.0.0.csv"
-    if not path.exists():
-        return
-    with open(path, newline="") as f:
-        for r in csv.DictReader(f):
-            yield ("maestro", r["canonical_composer"], r["canonical_title"],
-                   f"Piano-e-Competition {r['year']}, played on a Disklavier", "classical",
-                   int(float(r["duration"])), str(MAESTRO / r["midi_filename"]))
-
-
-# piano-midi.de heads its pages with surnames; MAESTRO's full names, so a composer is one composer
-# to search and to the radio.
+# piano-midi.de heads its pages with surnames; full names, so a composer reads the same in a
+# search and the radio (and in any library added later).
 PIANO_MIDI_NAMES = {
     "Albéniz": "Isaac Albéniz", "Bach": "Johann Sebastian Bach", "Balakirew": "Mily Balakirev",
     "Beethoven": "Ludwig van Beethoven", "Borodin": "Alexander Borodin", "Brahms": "Johannes Brahms",
@@ -244,7 +229,7 @@ def index():
         CREATE VIRTUAL TABLE fts USING fts5(composer, title, detail, genre, source,
             content='pieces', content_rowid='id', tokenize="unicode61 remove_diacritics 2");
     """)
-    for source in (from_local, from_maestro, from_piano_midi):
+    for source in (from_local, from_piano_midi):
         try:
             rows = list(source())
         except (OSError, ValueError) as e:
@@ -313,7 +298,7 @@ def search(words, limit=300):
         r = db.execute(f"SELECT {cols} FROM pieces WHERE id = ?", (pid,)).fetchone()
         if r:
             out.append({**as_piece(r), "recent": True})
-    rows = db.execute(f"SELECT {cols} FROM pieces WHERE source IN ('local', 'maestro', 'piano-midi') "
+    rows = db.execute(f"SELECT {cols} FROM pieces WHERE source IN ('local', 'piano-midi') "
                       "ORDER BY rank, composer, title LIMIT ?", (limit - len(out),)).fetchall()
     return out + [as_piece(r) for r in rows if str(r["id"]) not in recent]
 
@@ -447,8 +432,8 @@ FILLER = {"in", "and", "the", "of", "for", "from", "no", "nos", "op", "major", "
 
 
 def work(title):
-    """A title as (catalogue number, word set), to tell the same piece under other wording: MAESTRO
-    names one work "Sonata No. 3 in B Minor, Op. 58" and "Sonata 3 Op. 58"."""
+    """A title as (catalogue number, word set), to tell the same piece under other wording:
+    "Sonata No. 3 in B Minor, Op. 58" and "Sonata 3 Op. 58"."""
     t = unicodedata.normalize("NFKD", title.lower()).encode("ascii", "ignore").decode()
     cat = re.search(r"\b(op|opus|bwv|k|kv|d|l|hob|s|woo|bb|sz)\.?\s*(\d+[a-z]?)(?:[\s,.]*(?:no|nos)\.?\s*(\d+))?", t)
     sig = (cat.group(1).replace("opus", "op").replace("kv", "k"), cat.group(2), cat.group(3)) if cat else None

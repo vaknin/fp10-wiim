@@ -7,7 +7,7 @@ run as one sound system, entirely over the local network and Bluetooth (no WiiM 
   Wi-Fi (a PipeWire sink streamed to the amp, with its delay held at ~0.7 s), AirPods, or
   **piano mode**: the amp on Line In at a fixed gain, so the FP-10's own knob is the volume.
 - **`piano-play`** has the FP-10 itself play MIDI pieces over Bluetooth MIDI, heard through
-  the amp. It searches a classical library (MAESTRO and piano-midi.de, ~1,600 pieces), plays
+  the amp. It searches a classical library (piano-midi.de, ~340 pieces), plays
   with live pause and tempo (10-300 %), and has a radio: when a piece ends, a similar one
   follows, mostly by the same composer.
 - Two Omarchy shell plugins: **`kivan.sound`**, the sound picker (hold Super+Shift, tap R,
@@ -39,9 +39,8 @@ Change those constants for your own devices.
 piano-play index        # builds the library (~1 min; downloads piano-midi.de once)
 ```
 
-`piano-play index` reads MAESTRO from `~/.local/share/piano-play/lib/maestro-v3.0.0`
-([download](https://magenta.tensorflow.org/datasets/maestro), CC BY-NC-SA 4.0); piano-midi.de
-(CC BY-SA, Bernd Krueger) is fetched. Neither is in this repo.
+`piano-play index` fetches piano-midi.de (CC BY-SA, Bernd Krueger) and adds any `.mid` files
+under `~/Music/midi`. The library itself is not in this repo.
 
 Then add the binds in `hypr/bindings.lua` to `~/.config/hypr/bindings.lua`, and the two
 plugins to `plugins` in `~/.config/omarchy/shell.json`.
